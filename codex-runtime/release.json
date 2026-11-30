@@ -7,7 +7,7 @@
     "tokfit-codex/kernel/autoupdate.py": "e9b1a7ceb4597c9bdf072aac5be4eb420952d6025e3f00ad30b67cbed2b7d0bf",
     "tokfit-codex/kernel/cellule.py": "4fc8c2bad355d59ba8bb9d3015540bcca1dad7073476a79126d84b7f88d6fcdc",
     "tokfit-codex/kernel/compte.py": "6f27fcf7c701f28175913fcc9708218992a21f951e69899f4bd169e770864e2e",
-    "tokfit-codex/kernel/kernel.py": "998217459be68826be520df96f2772b58be411063b1f88fc41b1bdb1ff8d3aee",
+    "tokfit-codex/kernel/kernel.py": "ddd627fec9afa71f34320cef6ac34cd0902d3945591eb6c9a76cfe12157019a0",
     "tokfit-codex/kernel/output.py": "379b5967cf646faf0aff4312955cb7868487176a2d9739afba1e51839d442a58",
     "tokfit-codex/kernel/pack.py": "76321ad08ab1ffd40df3dd6a4683bacbf83244b6485b23ba0d936cb83735132a",
     "tokfit-codex/kernel/projet.py": "f478647506d37a38118e461f61c97abaa7705a48707d6e14810c972e3952fe85",
@@ -24,5 +24,5 @@
     "tokfit-codex/runtime/process.py": "48c20f0566c158f8c80490f4720d014429cb8b8090e29c72ff2a49fc1e0a2439",
     "tokfit-codex/runtime/relay.py": "1125c3c8763c7c600d85904e6e65fc92f6de649d6bb49389452ec23c8f91c324"
   },
-  "version": "0.7.52"
+  "version": "0.7.53"
 }

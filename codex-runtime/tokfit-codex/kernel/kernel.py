@@ -25,7 +25,8 @@ PYTHONHOME, ni site de l'utilisateur) et -B ; les paquets d'un venv du projet de
 version s'y ajoutent (`kernel/projet.py`, au démarrage du worker). Environnement des
 commandes qu'il lance : un dossier de shims en tête du PATH, où `python` et `python3`
 lancent le `.venv` du dossier courant s'il existe, sinon le premier `python3` du PATH,
-sinon le Python de tokfit (machine sans Python), et `PYTHONDONTWRITEBYTECODE=1`.
+sinon le Python de tokfit (machine sans Python), sans boucler avec un autre relais du PATH
+(`MARQUE_SHIM`), et `PYTHONDONTWRITEBYTECODE=1`.
 Les options du plugin n'y passent pas ; le lien au service arrive par une
 variable que le noyau retire à son démarrage (`kernel/pack.py`).
 """
@@ -36,7 +37,9 @@ import logging
 import os
 import queue
 import shlex
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -74,16 +77,28 @@ ARRETE = "[kernel stopped: the session is closing]"
 log = logging.getLogger("tokfit.kernel")
 # Shim de `python` et `python3` : les dossiers de shims (celui-ci, ceux d'un noyau qui lance ce noyau) sont
 # sautés, sinon deux shims se relanceraient l'un l'autre. PYTHONHOME ne vaut jamais pour le Python de tokfit.
+# Un autre relais du PATH peut relancer « le premier python3 du PATH qui n'est pas lui », donc ce shim (garde-fou
+# d'Alfie, boucle sans fin constatée le 30/11/2026) : avant chaque exec, le shim note dans `MARQUE_SHIM` son pid
+# et les dossiers déjà essayés ; rappelé dans le même processus (exec après exec, même pid), il les saute. Une
+# marque d'un autre pid (héritée par le vrai Python et ses enfants) ne compte pas.
+MARQUE_SHIM = "NOYAU_PY_SHIM"
 SHIM_PYTHON = """#!/bin/sh
 # {nom} du noyau : le .venv du dossier courant s'il existe, sinon le premier python3 du PATH, sinon le Python de tokfit.
 if [ -x .venv/bin/python ]; then exec "$(pwd)/.venv/bin/python" "$@"; fi
+essayes=
+case ${marque} in "$$:"*) essayes=${{{marque}#"$$:"}} ;; esac
 set -f
 IFS=:
 for d in $PATH; do
   case $d in ''|*/noyau-shims-*) continue ;; esac
-  if [ -x "$d/python3" ] && [ ! -d "$d/python3" ]; then exec "$d/python3" "$@"; fi
+  case ":$essayes:" in *":$d:"*) continue ;; esac
+  if [ -x "$d/python3" ] && [ ! -d "$d/python3" ]; then
+    {marque}="$$:$essayes:$d"
+    export {marque}
+    exec "$d/python3" "$@"
+  fi
 done
-unset PYTHONHOME
+unset PYTHONHOME {marque}
 exec {secours} "$@"
 """
 # Sous Windows (fichiers .cmd, trouvés par PATHEXT) : le .venv du dossier courant, sinon le premier python.exe
@@ -102,6 +117,9 @@ if not defined TOKFIT_PY set "PYTHONHOME=" & set "TOKFIT_PY={secours}"
 "%TOKFIT_PY%" %*
 """
 SHIMS = ("python", "python3")
+# Dossier des shims : `noyau-shims-<pid du serveur>-<hasard>`, retiré à l'arrêt du noyau ; un serveur tué sans
+# arrêter ses noyaux (SIGKILL, SIGTERM) laisse le sien, que le prochain dossier créé retire (pid mort).
+PREFIXE_SHIMS = "noyau-shims-"
 # Python du projet pour le noyau (17/11/2026, retours d'un client : Pillow absent du Python de tokfit, paquets
 # d'un .venv 3.14 invisibles d'un noyau 3.13) : la règle des shims, appliquée au dossier du noyau. La sonde
 # vérifie la version et les modules dont le worker a besoin, sans rien importer du projet : elle tourne depuis le
@@ -132,9 +150,42 @@ def creer_shims(dossier: Path, secours: str = sys.executable) -> Path:
             (dossier / f"{nom}.cmd").write_text(SHIM_CMD.format(nom=nom, secours=secours), encoding="utf-8")
             continue
         shim = dossier / nom
-        shim.write_text(SHIM_PYTHON.format(nom=nom, secours=shlex.quote(secours)), encoding="utf-8")
+        shim.write_text(SHIM_PYTHON.format(nom=nom, secours=shlex.quote(secours), marque=MARQUE_SHIM), encoding="utf-8")
         shim.chmod(0o755)
     return dossier
+
+
+def dossier_de_shims() -> "tempfile.TemporaryDirectory[str]":
+    """Un dossier neuf pour les shims d'un noyau, après le retrait de ceux des serveurs morts."""
+    balayer_shims(Path(tempfile.gettempdir()))
+    return tempfile.TemporaryDirectory(prefix=f"{PREFIXE_SHIMS}{os.getpid()}-")
+
+
+def balayer_shims(racine: Path) -> None:
+    """Retire de `racine` les dossiers de shims de cet utilisateur dont le serveur (pid du nom) est mort. Un nom
+    sans pid (avant le 30/11/2026) reste au nettoyage du système. Rien sous Windows, où `os.kill` tue."""
+    if tubes.WINDOWS:
+        return
+    for dossier in racine.glob(PREFIXE_SHIMS + "*"):
+        pid, separateur, _ = dossier.name[len(PREFIXE_SHIMS):].partition("-")
+        if not (separateur and pid.isdigit()) or processus_vivant(int(pid)):
+            continue
+        try:
+            infos = dossier.lstat()
+            if stat.S_ISDIR(infos.st_mode) and infos.st_uid == os.getuid():
+                shutil.rmtree(dossier)
+        except OSError as erreur:
+            log.warning("dossier de shims %s non retiré (%s)", dossier, erreur)
+
+
+def processus_vivant(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def relais_macos(chemin: str) -> bool:
@@ -287,7 +338,7 @@ class Noyau:
             lecture_interruption, self.interruption = os.pipe()
             enfant.append(lecture_interruption)
         if self.shims is None:
-            self.shims = tempfile.TemporaryDirectory(prefix="noyau-shims-")
+            self.shims = dossier_de_shims()
         env = environnement(creer_shims(Path(self.shims.name)), lien=self.lien)
         if self.python is None:
             self.python = python_du_projet(self.cwd or os.getcwd(), env) or sys.executable
