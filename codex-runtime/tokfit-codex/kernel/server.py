@@ -61,6 +61,7 @@ from kernel.compte import compte, schema as schema_compte  # noqa: E402
 from kernel.cellule import PROLONGEE_MAX  # noqa: E402
 from kernel.kernel import TIMEOUT_MAX, Noyau  # noqa: E402
 from kernel.output import MAX_SORTIE  # noqa: E402
+from kernel.serveurs_mcp import Resume  # noqa: E402
 from kernel.pack import (  # noqa: E402
     DELAI_RELANCE_S, DELAI_S, PREFIXE_DANS_LE_NOYAU, REFUS, Lien, Paquet, cle_attendue, compter, lien, recevoir,
 )
@@ -105,6 +106,9 @@ DEMARRAGE_S = 6.0
 RELANCES_S = (2.0, 4.0, 8.0, 15.0, 30.0, 60.0)
 PAS_LIEN_S = 0.5
 BORNE_S = 1800.0
+# Lecture des outils MCP de l'hôte (`OC_KERNEL_MCP`) pour la description de `agir` : délai de chaque requête ; le
+# premier `tools/list` l'attend au plus jusqu'à `DEMARRAGE_S`, sinon la description donne les noms seuls.
+RESUME_MCP_S = 20.0
 LISTE_CHANGEE = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
 # Posées par `kernel/launch.sh` quand il passe la main après avoir répondu lui-même (Python en cours d'installation) :
 # version du protocole déjà négociée (session ouverte), et la demande qu'il a lue sans y répondre.
@@ -213,7 +217,7 @@ class Compteur:
 
 
 def schema_outil(paquet: Paquet, native_tools: bool, codex: bool = False,
-                 attente_s: Optional[float] = None) -> Dict[str, Any]:
+                 attente_s: Optional[float] = None, mcp: str = "") -> Dict[str, Any]:
     delai = TIMEOUT_TEXTE + (ATTENTE_TEXTE.format(int(attente_s)) if attente_s is not None else "")
     properties: Dict[str, Any] = {
         "code": {"type": "string", "description": "Python code; the value of the last expression is shown."},
@@ -233,6 +237,8 @@ def schema_outil(paquet: Paquet, native_tools: bool, codex: bool = False,
         })
     if codex and paquet.codex_finish_instruction:
         description += " " + paquet.codex_finish_instruction
+    if mcp:
+        description += "\n\n" + mcp
     return {
         "name": OUTIL,
         "description": description,
@@ -315,6 +321,7 @@ class Serveur:
                                  if antigravity and root and owner.isdecimal() and len(owner) < 12 else None)
         self.amorce = code_amorce(paquet) if paquet is not None else None
         self.cwd = os.getcwd()
+        self.mcp = Resume(env)
         # Paquet et amorce arrivent d'un autre fil (`installer`) : lus et écrits sous `etat`.
         self.etat = threading.Lock()
         # Levé quand le client a fini d'ouvrir la session : une annonce n'est jamais écrite avant.
@@ -350,6 +357,7 @@ class Serveur:
             return self.resultat(ident, {})
         if methode == "tools/list":
             self.attendre_depart()
+            self.mcp.attendre(DEMARRAGE_S - (time.monotonic() - self.depart))
             self.initialise.set()
             outils = self.outils()
             self.antigravity_ready(any(outil["name"] == OUTIL for outil in outils), catalog=True)
@@ -416,7 +424,8 @@ class Serveur:
         Windows), `compte` avec le lien (paquet reçu ou non)."""
         with self.etat:
             paquet = self.paquet
-        outils = [schema_outil(paquet, self.native_tools, self.codex_client, self.attente_s)] if paquet is not None and NOYAU_POSSIBLE else []
+        outils = [schema_outil(paquet, self.native_tools, self.codex_client, self.attente_s,
+                               self.mcp.texte())] if paquet is not None and NOYAU_POSSIBLE else []
         if self.lien() is not None:
             outils.append(schema_compte())
         return outils
@@ -647,6 +656,7 @@ def main() -> None:
     # arrivés plus tard sont annoncés (`notifications/tools/list_changed`).
     serveur.premier.clear()
     serveur.depart = time.monotonic()
+    serveur.mcp.demarrer(RESUME_MCP_S)
     arret = threading.Event()
     rattrapage = threading.Thread(target=rattraper, args=(serveur, arret, lambda: serveur.annoncer(sortie)),
                                   name="lien-et-paquet", daemon=True)

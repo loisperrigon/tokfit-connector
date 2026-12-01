@@ -50,6 +50,7 @@ from kernel.output import (  # noqa: E402
 from kernel import pack  # noqa: E402
 from kernel.pack import PREFIXE_DANS_LE_NOYAU, prendre_lien  # noqa: E402
 from kernel.projet import ajouter as ajouter_projet  # noqa: E402
+from kernel.serveurs_mcp import Espace, McpError  # noqa: E402
 
 CELLULE = "<cell-{}>"
 
@@ -164,6 +165,8 @@ def images_valides(images: object) -> List[Dict[str, str]]:
 
 def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
     espace: Dict[str, Any] = {"__name__": "__main__", "__builtins__": __builtins__, IMAGES_OK: True, PLACE_OK: True}
+    # Serveurs MCP de l'hôte (`OC_KERNEL_MCP`, `kernel/serveurs_mcp.py`) : lancés à leur première utilisation.
+    espace.update(mcp=Espace(os.environ, espace), McpError=McpError)
     requetes = os.fdopen(fd_requetes, "r", encoding="utf-8")
     reponses = os.fdopen(fd_reponses, "w", encoding="utf-8", newline="\n")
     cellule.ouvrir(reponses)
