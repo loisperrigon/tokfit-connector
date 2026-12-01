@@ -5,8 +5,8 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { PromptComposeSection, ToolDescribeResult } from 'claude-code'
-import { KERNEL_TOOL, LEGACY_FINISHED, READY_MS } from '../hooks/kernel'
-import { DEFERRED, DENIED, EXECUTION_SECTION, FINISHED, KERNEL_SECTION, LISTING, REFUSAL, TEST_PLAN, THINKING_SECTION } from './plan'
+import { KERNEL_TOOL, LEGACY_FINISHED, PROBE_MS, READY_MS, RECHECK_MS } from '../hooks/kernel'
+import { DEFERRED, DENIED, EXECUTION_SECTION, FINISHED, KERNEL_SECTION, LISTING, LOST_TEXT, REFUSAL, TEST_PLAN, THINKING_SECTION } from './plan'
 import { DEFAULT_URL, end, spawn, step, streamed, unconfigured, user, world } from './support'
 import type { Options, Reply, World } from './support'
 import { PLAN_RETRY_MS, PLAN_TIMEOUT_MS } from '../hooks/plan'
@@ -773,6 +773,129 @@ describe('levier sans effet', () => {
     await w.clock.advance(READY_MS)
     expect(await placement($, 'Read')).toEqual({ description: 'outil Read' })
     expect((await check($, 'Bash')).decision).toBe('allow')
+  })
+
+  // Serveur `outils` arrêté en pleine session (sur un Mac, application hôte fermée : 01/12/2026) : le moteur garde
+  // `agir` dans la liste des outils et répond à sa place ; les outils intégrés reviennent dès le premier échec.
+  const PROBE = `plugin:tokfit:outils agir {}`
+
+  function cut(options: Options = {}): { lost: { value: boolean }; options: Options } {
+    const lost = { value: false }
+    return { lost, options: connected({ lost: () => lost.value, ...options }) }
+  }
+
+  test('serveur d’outils perdu en pleine session : les outils intégrés reviennent au premier échec de agir', async ($, on) => {
+    const { lost, options } = cut()
+    const w = world(on, options)
+    expect((await placement($, 'Read')).isDeferred).toBe(true)
+    expect((await placement($, PYTHON, OURS, true)).isDeferred).toBe(false)
+    await step($, 0, { turnId: 't1' })
+    expect((await check($, 'Bash')).decision).toBe('deny')
+    lost.value = true
+    const answer = await $.tool.call({ tool: PYTHON, tool_use_id: 'tu-1', code: 'print(1)' })
+    // Le prompt système du fil ne change plus : la phrase du plan, jointe à l'erreur, dit au modèle de continuer sans agir.
+    expect(answer.isError).toBe(true)
+    expect(answer.context).toEqual([LOST_TEXT])
+    expect(w.mcpCalls).toEqual([PROBE])
+    expect(w.invalidated).toEqual(['tool.describe'])
+    expect((await check($, 'Bash')).decision).toBe('allow')
+    expect((await check($, 'Read')).decision).toBe('allow')
+    // Places du moteur rendues dès la requête suivante (cache du prompt invalidé), une fois par outil déplacé.
+    expect(await placement($, 'Read')).toEqual({ description: 'outil Read', breakPromptCache: true })
+    expect(await placement($, PYTHON, OURS, true)).toEqual({ description: `outil ${PYTHON}`, isDeferred: true, breakPromptCache: true })
+    expect(await placement($, 'Read')).toEqual({ description: 'outil Read' })
+    const ids = (await $.prompt.compose(COMPOSE)).sections.map(found => found.id)
+    expect(ids).toContain('tools')
+    expect(ids.filter(id => id.endsWith('kernel'))).toEqual([])
+  })
+
+  test('serveur d’outils revenu (reconnexion du moteur) : le levier reprend sans attendre un appel de agir', async ($, on) => {
+    const { lost, options } = cut()
+    const w = world(on, options)
+    lost.value = true
+    await $.tool.call({ tool: PYTHON, tool_use_id: 'tu-1', code: 'print(1)' })
+    expect((await check($, 'Bash')).decision).toBe('allow')
+    lost.value = false
+    await w.clock.advance(RECHECK_MS[0])
+    await check($, 'Bash')
+    await w.clock.settle()
+    expect((await check($, 'Bash')).decision).toBe('deny')
+    // Le levier revenu reprend ses places sans attendre un nouveau fil.
+    expect(await placement($, 'Read')).toEqual({ description: 'outil Read', isDeferred: true, breakPromptCache: true })
+  })
+
+  test('agir de nouveau servi : le levier reprend aussitôt', async ($, on) => {
+    const { lost, options } = cut()
+    const w = world(on, options)
+    lost.value = true
+    await $.tool.call({ tool: PYTHON, tool_use_id: 'tu-1', code: 'print(1)' })
+    expect((await check($, 'Bash')).decision).toBe('allow')
+    // Chaque nouvel essai de agir, serveur toujours perdu, porte la phrase.
+    expect((await $.tool.call({ tool: PYTHON, tool_use_id: 'tu-2', code: 'print(1)' })).context).toEqual([LOST_TEXT])
+    lost.value = false
+    const served = await $.tool.call({ tool: PYTHON, tool_use_id: 'tu-3', code: 'print(1)' })
+    expect(served.isError).toBeFalsy()
+    expect(served.context).toBeUndefined()
+    expect((await check($, 'Bash')).decision).toBe('deny')
+    expect(w.invalidated).toEqual(['tool.describe', 'tool.describe'])
+  })
+
+  test('serveur toujours perdu : outils intégrés rendus, sondes de plus en plus espacées, jamais sur le chemin', async ($, on) => {
+    const { lost, options } = cut()
+    const w = world(on, options)
+    lost.value = true
+    await $.tool.call({ tool: PYTHON, tool_use_id: 'tu-1', code: 'print(1)' })
+    for (let i = 0; i < 3; i++) expect((await check($, 'Bash')).decision).toBe('allow')
+    expect(w.mcpCalls).toHaveLength(1)
+    for (const [i, gap] of RECHECK_MS.entries()) {
+      await w.clock.advance(gap - 1)
+      await check($, 'Bash')
+      await w.clock.settle()
+      expect(w.mcpCalls).toHaveLength(i + 1)
+      await w.clock.advance(1)
+      expect((await check($, 'Bash')).decision).toBe('allow')
+      await w.clock.settle()
+      expect(w.mcpCalls).toHaveLength(i + 2)
+    }
+  })
+
+  test('erreur de la cellule, serveur joint : le levier reste', async ($, on) => {
+    const w = world(on, connected({ python: () => ({ error: ['Traceback: ZeroDivisionError'] }), lost: () => false }))
+    const answer = await $.tool.call({ tool: PYTHON, tool_use_id: 'tu-1', code: '1/0' })
+    expect(answer.context).toBeUndefined()
+    expect(w.mcpCalls).toEqual([PROBE])
+    expect(w.invalidated).toEqual([])
+    expect((await check($, 'Bash')).decision).toBe('deny')
+  })
+
+  test('appel de agir réussi : aucune sonde', async ($, on) => {
+    const w = world(on, connected({ lost: () => false }))
+    await $.tool.call({ tool: PYTHON, tool_use_id: 'tu-1', code: 'print(1)' })
+    expect(w.mcpCalls).toEqual([])
+  })
+
+  test('moteur qui refuse la sonde : un échec de agir laisse le levier tel quel', async ($, on) => {
+    world(on, connected({ python: () => ({ error: ['MCP server "plugin:tokfit:outils" is not connected'] }) }))
+    await $.tool.call({ tool: PYTHON, tool_use_id: 'tu-1', code: 'print(1)' })
+    expect((await check($, 'Bash')).decision).toBe('deny')
+  })
+
+  test('sonde sans réponse : rendue après PROBE_MS, le levier reste', async ($, on) => {
+    const w = world(on, connected({ python: () => ({ error: ['erreur'] }), probe: 'silent' }))
+    const pending = $.tool.call({ tool: PYTHON, tool_use_id: 'tu-1', code: 'print(1)' })
+    await w.clock.advance(PROBE_MS)
+    expect((await pending).isError).toBe(true)
+    expect((await check($, 'Bash')).decision).toBe('deny')
+  })
+
+  test('serveur perdu : l’étape le dit au service (server_down)', async ($, on) => {
+    const { lost, options } = cut()
+    const w = world(on, options)
+    lost.value = true
+    await $.tool.call({ tool: PYTHON, tool_use_id: 'tu-1', code: 'print(1)' })
+    await step($, 0, { turnId: 't1' })
+    const steps = await sentSteps($, w)
+    expect(steps.map(s => [s.kernel_unavailable, s.kernel_reason])).toEqual([[true, 'server_down']])
   })
 
   test('plan redemandé après un échec, au plus tôt après le délai de reprise', async ($, on) => {

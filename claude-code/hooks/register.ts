@@ -46,7 +46,7 @@ import { SYNC_MS, adopt, animate, badge, refresh, statusText } from './badge'
 import type { Gain } from './badge'
 import { band } from './band'
 import { health, notice as healthNotice, refreshed } from './python'
-import type { Health } from './python'
+import type { Diagnosis, Health } from './python'
 import type { Badge } from './badge'
 import { awake, back, cancel, rest, waited, warm } from './warm'
 import { refusedText, twin } from './single'
@@ -56,7 +56,7 @@ import { carried, prefix, taken } from './prefix'
 import type { Prefix } from './prefix'
 import type { KernelPlan, Plans, PrefixPlan, SessionPlan } from './plan'
 import type { Warm } from './warm'
-import { attachmentCut, called, composed, composedCut, contradicts, finalAnswer, forked, isAccountTool, isBehind, isDenied, isKernelTool, KERNEL_MATCH, kernel, kernelFacts, kernelLoop, kernelReady, offeredTo, passed, placed, refused, refusedFinish, searchable, shortened, sessionOf, summaryOf, unlisted, withAgent } from './kernel'
+import { attachmentCut, called, composed, composedCut, contradicts, finalAnswer, forked, isAccountTool, isBehind, isDenied, isKernelTool, KERNEL_MATCH, kernel, kernelFacts, kernelLoop, kernelReady, lostNotice, offeredTo, restored, serverAnswered, serverLost, passed, placed, refused, refusedFinish, searchable, shortened, sessionOf, summaryOf, unlisted, withAgent } from './kernel'
 import type { LoopFacts } from './kernel'
 import { languageRefusal } from './language'
 import type { Kernel } from './kernel'
@@ -1003,7 +1003,7 @@ export const register: Register = (on, options) => {
       if (s.to && plan?.kernel && !s.off.has('kernel') && !(await kernelReady($, s.kernel))) {
         before.kernel_unavailable = true
         // Dernier diagnostic (relu au démarrage, puis à intervalles) : rien n'est attendu sur le chemin de l'étape.
-        const why = s.health.diagnosis
+        const why: Diagnosis | null | undefined = s.kernel.down ? { reason: 'server_down' } : s.health.diagnosis
         void refreshed($, s.health, true)
         if (why) {
           before.kernel_reason = why.reason
@@ -1134,9 +1134,17 @@ export const register: Register = (on, options) => {
     const call = withAgent(e, cwd, e.agentId === undefined ? await loopFacts($, s) : undefined)
     const result = await next(call)
     try {
+      if (result.deny === undefined && !result.isError) serverAnswered($, s.kernel)
       const plan = isKernelTool(call.tool) && result.deny === undefined ? await kernelOn($, s) : null
+      if (plan) {
+        called(s.kernel, call.agentId)
+        // Serveur `outils` perdu (kernel.ts, `serverLost`) : les outils intégrés reviennent dès la requête suivante.
+        await serverLost($, s.kernel, result.isError, plan.lost)
+      }
+      const hint = result.deny === undefined ? lostNotice(s.kernel, result.isError) : undefined
+      // Sans `ref` ni `text` : le moteur reprendrait tel quel son message, sans la phrase.
+      if (hint !== undefined && result.isError) return { isError: true, result: result.result, context: [...(result.context ?? []), hint] }
       if (!plan) return result
-      called(s.kernel, call.agentId)
       const summary = call.agentId === undefined && !result.isError ? summaryOf(result.result, plan.finished) : undefined
       const refusal = summary !== undefined && !s.kernel.languageAsked ? await otherLanguage($, summary) : undefined
       if (refusal !== undefined) {
@@ -1177,8 +1185,8 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     try {
       const plan = await kernelOn($, s)
-      return plan && (isKernelTool(e.tool) || isAccountTool(e.tool) || isBehind(plan, e.tool))
-        ? placed(s.kernel, plan, e, result) : result
+      if (!plan) return restored(s.kernel, e.tool, result)
+      return isKernelTool(e.tool) || isAccountTool(e.tool) || isBehind(plan, e.tool) ? placed(s.kernel, plan, e, result) : result
     } catch {
       // Configuration ou liste des outils illisible : description inchangée.
       return result

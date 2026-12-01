@@ -1,7 +1,7 @@
 // Monde simulé sous le connecteur : fichier de configuration, service
 // (réponses programmées), conversation, horloge, et tout ce qui se voit à
 // l'écran ou s'écrit sur la machine. Aucun réseau, aucun disque.
-import type { AgentSpawnInput, ModelForkResult, PromptComposeSection, RenderSurface, SessionContextBreakdown, On, SessionMessage, ToolOfferInput, ToolUseSummary, TurnStepInput, TurnStepResult, TurnStepToolUse, TurnUsage } from 'claude-code'
+import type { AgentSpawnInput, McpToolResult, ModelForkResult, PromptComposeSection, RenderSurface, SessionContextBreakdown, On, SessionMessage, ToolOfferInput, ToolUseSummary, TurnStepInput, TurnStepResult, TurnStepToolUse, TurnUsage } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
 import { expect, mock } from 'claude-code/testing'
 import { DEFAULT_URL } from '../hooks/service'
@@ -111,6 +111,10 @@ export type Options = {
   python?: (code: string, args: Readonly<Record<string, unknown>>) => string | readonly string[] | { error: readonly string[] }
   // Rappels joints au résultat de `python` (ceux d'un crochet PostToolUse : `context` du moteur).
   pythonContext?: readonly string[]
+  // Serveur `outils` perdu (le moteur répond à sa place, `agir` comme `$.mcp.call`) ; absent : le moteur refuse
+  // `$.mcp.call`. `probe` : 'silent', la sonde du connecteur (`$.mcp.call`) reste sans réponse.
+  lost?: () => boolean
+  probe?: 'silent'
   // ToolSearch du moteur : noms trouvés pour la requête ; par défaut, il ne tourne pas.
   search?: (query: string) => string[]
   // Hooks Stop des réglages sous le connecteur (`hooks/completion.py`, ceux de l'utilisateur) : leur
@@ -125,6 +129,9 @@ export type Options = {
   // Lien du tableau de bord (`/v1/dashboard/link`) ; par défaut 404.
   dashboard?: () => Reply
 }
+
+// Réponse du moteur quand le serveur `outils` est perdu (Claude Code 2.1.333).
+const LOST = 'MCP server "plugin:tokfit:outils" is not connected'
 
 export type World = {
   // Fichiers du monde simulé, modifiables en cours de test (l'application hôte les réécrit).
@@ -148,6 +155,10 @@ export type World = {
   steps: TurnStepInput[]
   // Tout texte non vide montré à l'écran (ligne d'état, journal, bulles, notifications).
   shown: string[]
+  // Appels `$.mcp.call` du connecteur : serveur, outil, arguments.
+  mcpCalls: string[]
+  // Événements dont le module a fait jeter les réponses en cache (`$.ui.invalidate`).
+  invalidated: string[]
   // Tout ce que le connecteur écrit sur la machine ou envoie ailleurs qu'au service.
   written: string[]
   // Magasin du plugin (`$.store`), tel que le connecteur l'a laissé.
@@ -175,7 +186,7 @@ export function world(on: On, options: Options = {}): World {
   const text = options.config === undefined ? config() : options.config
   if (text !== null) files[options.configPath ?? CONFIG_PATH] = text
   const w: World = {
-    files, clock, sent: [], steps: [], shown: [], written: [], spawned: [], forks: [], forkEfforts: [], compactions: [],
+    files, clock, sent: [], steps: [], shown: [], mcpCalls: [], invalidated: [], written: [], spawned: [], forks: [], forkEfforts: [], compactions: [],
     store: { ...options.store }, commands: [],
     anonymousCalls: () => w.sent.filter(s => s.url.endsWith('/v1/keys/anonymous')),
     routes: () => w.sent.filter(s => s.url.endsWith('/v1/route')),
@@ -267,6 +278,7 @@ export function world(on: On, options: Options = {}): World {
   on('ui.toast', async ($, e) => show('ui.toast', e.text))
   on('ui.notify', async ($, e) => { show('ui.notify', e.text); return { deny: 'monde simulé' } })
   on('ui.notice', async ($, e) => show('ui.notice', e.text))
+  on('ui.invalidate', async ($, e, next) => { w.invalidated.push(e.event); return next(e) })
   const refuse = (event: string, e: unknown): { deny: string } => {
     w.written.push(`${event} ${JSON.stringify(e)}`)
     return { deny: 'monde simulé' }
@@ -286,6 +298,14 @@ export function world(on: On, options: Options = {}): World {
   on('classic.Stop', async () => options.stop?.() ?? {})
   // Pièces jointes du moteur : rendues telles quelles sous le connecteur.
   on('prompt.attachment', async ($, e) => ({ text: e.text }))
+  // `$.mcp.call` du connecteur : réponse du serveur à un appel de `agir` sans `code`, ou du moteur s'il est perdu.
+  on('mcp.call', async ($, e) => {
+    w.mcpCalls.push(`${e.server} ${e.tool} ${JSON.stringify(e.args)}`)
+    if (options.probe === 'silent') return new Promise<{ value: McpToolResult }>(() => { /* jamais de réponse */ })
+    if (!options.lost) throw new Error('monde simulé : aucun serveur MCP')
+    const text = options.lost() ? LOST : 'missing `code` argument (text)'
+    return { value: { content: [{ type: 'text', text }], isError: true } }
+  })
   on('tool.list', async () => ({
     value: (options.tools ?? []).map(name => ({ name, description: `outil ${name}`, mcp: name.startsWith('mcp__') })),
   }))
@@ -296,6 +316,9 @@ export function world(on: On, options: Options = {}): World {
       calls.set(loop, [...calls.get(loop) ?? [], { tool, tool_use_id, input }])
     }
     if (options.slow?.tool) await clock.sleep(options.slow.tool)
+    if (options.lost?.() && e.tool.startsWith('mcp__') && e.tool.endsWith('__agir')) {
+      return { isError: true as const, result: `Error: ${LOST}`, text: LOST }
+    }
     if (options.python && e.tool.startsWith('mcp__') && e.tool.endsWith('__agir')) {
       const out = options.python('code' in e ? String(e.code) : '', e)
       const failed = typeof out === 'object' && 'error' in out

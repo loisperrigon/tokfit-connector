@@ -6,6 +6,7 @@ export const THINKING_TEXT = 'TEST-section-réflexion'
 export const PERSISTENCE_TEXT = 'TEST-section-persistance'
 export const KERNEL_TEXT = 'TEST-consigne-noyau'
 export const REFUSAL = 'TEST-refus-noyau'
+export const LOST_TEXT = 'TEST-serveur-perdu'
 export const DENIED = ['Read', 'Write', 'Edit', 'Bash', 'Grep', 'Glob']
 export const DEFERRED = ['Workflow', 'ScheduleWakeup', 'ReportFindings', 'ListAgents']
 export const FANOUT_MS = 2_000
@@ -31,7 +32,7 @@ export const TEST_PLAN = {
   warm: { prompt: PING_TEXT },
   kernel: {
     section: KERNEL_TEXT, replaces: 'tools', behind: [...DENIED, ...DEFERRED], denied: DENIED, refusal: REFUSAL,
-    attachment: { type: 'auto_mode', contains: 'Bash tool' }, finished: FINISHED, listings: [LISTING],
+    attachment: { type: 'auto_mode', contains: 'Bash tool' }, finished: FINISHED, listings: [LISTING], lost: LOST_TEXT,
   },
 }
 

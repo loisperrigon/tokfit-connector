@@ -122,11 +122,20 @@ export type Kernel = {
   sectionCut: number
   trimmed: Map<string, number>
   offered: Set<string>
+  // Serveur `outils` vu perdu par un appel de `agir` (`serverLost`) : le levier se retire jusqu'à son retour ;
+  // `rechecks` : sondes sans réponse du serveur depuis, `probing` : une sonde en cours ; `restore` : outils déplacés
+  // par le levier, à rendre à la place du moteur à leur prochaine description (`restored`).
+  down: boolean
+  rechecks: number
+  probing: boolean
+  restore: Set<string>
+  // Phrase du plan jointe à chaque appel de `agir` en erreur tant que le serveur est perdu (`lostNotice`).
+  hint: string | undefined
 }
 
 export function kernel(): Kernel {
   return { session: undefined, ready: false, checkedAt: Number.NEGATIVE_INFINITY, calls: new Map(), denied: new Map(), pass: 'never', summary: undefined, stopped: false,
-    languageAsked: false, moved: new Map(), sectionCut: 0, trimmed: new Map(), offered: new Set() }
+    languageAsked: false, moved: new Map(), sectionCut: 0, trimmed: new Map(), offered: new Set(), down: false, rechecks: 0, probing: false, restore: new Set(), hint: undefined }
 }
 
 // État remis à neuf quand la session change (`/clear`, reprise d'une autre).
@@ -184,10 +193,93 @@ export async function permissionRules($: EngineInterface): Promise<boolean> {
   }
 }
 
+// Serveur `outils` arrêté en pleine session (sur un Mac, l'application hôte qui l'a lancé fermée, 01/12/2026) : Claude
+// Code garde `agir` dans la liste des outils et répond à chaque appel une erreur à lui (« Connection closed », « not
+// connected ») jusqu'à se reconnecter seul, après une attente qui monte à 15 min ; `$.mcp.connect` le dit connecté
+// quand même (2.1.333). Sans cela, les outils intégrés resteraient refusés et la session sans aucun moyen d'agir.
+// Après un appel de `agir` en erreur, le serveur est sondé par un appel sans `code` (`$.mcp.call`) : lui seul rend
+// NO_CODE, sans démarrer de noyau. Autre réponse : le levier se retire aussitôt. Il revient dès qu'un appel de `agir`
+// est servi, ou qu'une sonde, refaite hors du chemin des outils après des écarts croissants, reçoit NO_CODE.
+export const NO_CODE = 'missing `code` argument (text)'
+// Délai de la sonde : sans réponse, rien n'est su et le levier reste tel quel.
+export const PROBE_MS = 3000
+export const RECHECK_MS = [2_000, 5_000, 15_000, 30_000, 60_000] as const
+const SERVER_NAME = `plugin:${NAME}:${SERVER}`
+
+// Vrai : le serveur répond ; faux : le moteur répond à sa place ; undefined : rien ne permet d'en juger.
+async function serverUp($: EngineInterface): Promise<boolean | undefined> {
+  const stop = new AbortController()
+  const answer = Promise.resolve()
+    .then(() => $.mcp.call(SERVER_NAME, TOOL))
+    .then(reply => reply.content.some(block => block.type === 'text' && block.text === NO_CODE),
+      // Moteur sans `$.mcp`, ou qui refuse l'appel : rien n'est su.
+      () => undefined)
+  const late = $.clock.sleep(PROBE_MS, { signal: stop.signal }).then(() => undefined, () => undefined)
+  try {
+    return await Promise.race([answer, late])
+  } finally {
+    stop.abort()
+  }
+}
+
+// Appel de `agir` en erreur, levier actif : erreur de la cellule, ou serveur perdu ; perdu, le levier se retire.
+// Le prompt système enregistré du fil ne change plus (consigne du noyau comprise) : la phrase `hint` du plan, jointe
+// à l'erreur, dit au modèle de continuer avec les outils intégrés ; les descriptions sont redemandées (`restored`).
+export async function serverLost($: EngineInterface, k: Kernel, isError: boolean | undefined, hint: string | undefined): Promise<void> {
+  if (!isError || (await serverUp($)) !== false) return
+  k.down = true
+  k.ready = false
+  k.rechecks = 0
+  k.restore = new Set(k.moved.keys())
+  k.hint = hint
+  k.checkedAt = await $.clock.now()
+  $.ui.invalidate('tool.describe')
+}
+
+// Appel de `agir` en erreur, serveur perdu : la phrase du plan suit l'erreur, que le modèle lit seul.
+export function lostNotice(k: Kernel, isError: boolean | undefined): string | undefined {
+  return k.down && isError ? k.hint : undefined
+}
+
+// Appel de `agir` servi : le serveur répond, le levier peut reprendre ; son premier passage invalide de nouveau le
+// cache du prompt, pour que les outils reprennent leur place sans attendre un nouveau fil.
+export function serverAnswered($: EngineInterface, k: Kernel): void {
+  if (!k.down) return
+  k.down = false
+  k.pass = 'never'
+  k.restore.clear()
+  $.ui.invalidate('tool.describe')
+}
+
+// Levier retiré, serveur perdu : chaque outil qu'il avait déplacé revient à la place du moteur dès la requête suivante
+// (sans `breakPromptCache`, le moteur garderait sa place jusqu'à un nouveau fil : Read toujours derrière ToolSearch).
+export function restored(k: Kernel, tool: string, result: ToolDescribeResult): ToolDescribeResult {
+  return k.down && k.restore.delete(tool) ? { ...result, breakPromptCache: true } : result
+}
+
+async function recheck($: EngineInterface, k: Kernel): Promise<void> {
+  k.probing = true
+  try {
+    if (await serverUp($)) serverAnswered($, k)
+    else k.rechecks += 1
+  } finally {
+    k.probing = false
+  }
+}
+
 export async function kernelReady($: EngineInterface, k: Kernel): Promise<boolean> {
   await sessionOf($, k)
   // Absent : relu à chaque fois (il prend dès qu'il apparaît) ; présent : relu au plus toutes les READY_MS.
   const now = await $.clock.now()
+  if (k.down) {
+    // L'indice reste dans la liste : le dernier écart vaut pour toutes les sondes suivantes.
+    const gap = RECHECK_MS[Math.min(k.rechecks, RECHECK_MS.length - 1)] ?? Number.POSITIVE_INFINITY
+    if (!k.probing && now - k.checkedAt >= gap) {
+      k.checkedAt = now
+      void recheck($, k)
+    }
+    return false
+  }
   if (!k.ready || now - k.checkedAt >= READY_MS) {
     const tools = await $.tool.list()
     k.ready = tools.some(tool => tool.mcp && isKernelTool(tool.name)) && !inCodeMode(tools) && !(await permissionRules($))

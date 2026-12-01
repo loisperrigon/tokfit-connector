@@ -22,6 +22,8 @@ export type Listing = { type: string; entry: number }
 export type KernelPlan = {
   section: string; replaces: string; behind: ReadonlySet<string>; denied: ReadonlySet<string>; refusal: string
   attachment: { type: string; contains: string }; finished: string; listings: readonly Listing[]
+  // Phrase jointe à l'erreur de `agir` quand son serveur est perdu (kernel.ts, `serverLost`) ; absente d'un service plus ancien.
+  lost: string | undefined
 }
 
 // Sections du prompt système qui changent d'une session à l'autre, déplacées dans le contexte
@@ -102,7 +104,7 @@ function kernelOf(value: unknown): KernelPlan | undefined {
   if (section === undefined || replaces === undefined || refusal === undefined || finished === undefined || !behind || !denied
       || type === undefined || contains === undefined) return undefined
   return { section, replaces, refusal, finished, behind: new Set(behind), denied: new Set(denied), attachment: { type, contains },
-    listings: listingsOf(raw?.listings) }
+    listings: listingsOf(raw?.listings), lost: text(raw?.lost) }
 }
 
 function prefixOf(value: unknown): PrefixPlan | undefined {

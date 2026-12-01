@@ -110,6 +110,9 @@ BORNE_S = 1800.0
 # premier `tools/list` l'attend au plus jusqu'à `DEMARRAGE_S`, sinon la description donne les noms seuls.
 RESUME_MCP_S = 20.0
 LISTE_CHANGEE = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+# Réponse à un appel de `agir` sans `code`, rendue avant tout noyau : le connecteur Claude Code s'en sert pour savoir
+# si le serveur répond encore (NO_CODE de hooks/kernel.ts, à garder égal).
+SANS_CODE = "missing `code` argument (text)"
 # Posées par `kernel/launch.sh` quand il passe la main après avoir répondu lui-même (Python en cours d'installation) :
 # version du protocole déjà négociée (session ouverte), et la demande qu'il a lue sans y répondre.
 REPRISE = "TOKFIT_MCP_REPRISE"
@@ -494,7 +497,7 @@ class Serveur:
             arguments = {key: arguments[key] for key in ("code", "timeout_s") if key in arguments}
         code = arguments.get("code")
         if not isinstance(code, str):
-            return self.texte(ident, "missing `code` argument (text)", erreur=True)
+            return self.texte(ident, SANS_CODE, erreur=True)
         arrivee = time.monotonic()
         delai = arguments.get("timeout_s", TIMEOUT_DEFAUT)
         delai = min(max(delai, 1), TIMEOUT_MAX) if isinstance(delai, int) and not isinstance(delai, bool) else TIMEOUT_DEFAUT
