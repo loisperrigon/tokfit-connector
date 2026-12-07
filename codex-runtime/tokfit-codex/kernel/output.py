@@ -11,7 +11,9 @@ ERREUR = re.compile(r"Traceback|error|FAIL|panicked|assert", re.IGNORECASE)
 PART_DEBUT = 0.2
 PART_ERREURS = 0.4
 FIN_ERREURS = "[…]\n"
-# Sortie entière d'une cellule, gardée dans `_output` du noyau (et `_sortie`, ancien nom) : bornée quand même (mémoire).
+# Sortie entière de la dernière cellule coupée, gardée dans `_output` du noyau (et `_sortie`, ancien nom) : bornée quand
+# même (mémoire). Les marques de coupe disent l'appel qui la relit : `read(text=_output, …)` de l'amorce, un outil de
+# lecture, a la place des lectures (un print de la tranche était coupé à nouveau, retour d'un client du 07/12/2026).
 COMPLET_MAX = 1_000_000
 TRACEBACK_LIGNES = 15
 DANS_SORTIE = ", full text in _output"
@@ -22,6 +24,7 @@ PLACE_OK = "__room_ok__"
 PLACE_MAX = 32_000
 PLACE_TEXTES = 64
 # Ligne plus longue que LIGNE_MAX dans une sortie à couper : son début et sa fin seulement, la ligne entière dans `_output`.
+RELIRE = "read(text=_output, start={debut}, end={fin})"
 LIGNE_MAX = 300
 LIGNE_DEBUT = 200
 LIGNE_FIN = 40
@@ -44,11 +47,12 @@ def passages_demandes(textes: object, sortie: str) -> List[Tuple[int, int]]:
 
 def raccourcit_lignes(texte: str, premiere_ligne: int = 1, indice: str = "") -> str:
     """Chaque ligne de plus de LIGNE_MAX caractères réduite à son début et sa fin ; avec `indice`, la marque donne la
-    ligne entière (`_output.splitlines()[n]`, `premiere_ligne` étant le numéro de la première ligne de `texte`)."""
+    ligne entière (RELIRE, `premiere_ligne` étant le numéro de la première ligne de `texte`)."""
     lignes = texte.split("\n")
     for rang, ligne in enumerate(lignes):
         if len(ligne) > LIGNE_MAX:
-            ou = f": _output.splitlines()[{premiere_ligne + rang - 1}]" if indice else ""
+            numero = premiere_ligne + rang
+            ou = f": {RELIRE.format(debut=numero, fin=numero)}" if indice else ""
             lignes[rang] = (f"{ligne[:LIGNE_DEBUT]} [… {len(ligne) - LIGNE_DEBUT - LIGNE_FIN} characters of this line "
                             f"removed{ou} …] {ligne[-LIGNE_FIN:]}")
     return "\n".join(lignes)
@@ -99,11 +103,11 @@ def marge_valide(marge: object) -> int:
 
 def marqueur(retires: int, indice: str = "", lignes: Optional[Tuple[int, int]] = None) -> str:
     """Marque d'une coupe ; avec `indice` (texte entier gardé ailleurs), les lignes coupées et leur tranche
-    `_output.splitlines()[a:b]`, à lire sans relancer la commande."""
+    lue par RELIRE, sans relancer la commande."""
     if indice and lignes is not None:
         premiere, derniere = lignes
-        return (f"\n[… {retires} characters removed{indice}: lines {premiere}-{derniere} are "
-                f"_output.splitlines()[{premiere - 1}:{derniere}] …]\n")
+        return (f"\n[… {retires} characters removed{indice}: lines {premiere}-{derniere}, "
+                f"{RELIRE.format(debut=premiere, fin=derniere)} …]\n")
     return f"\n[… {retires} characters removed{indice} …]\n"
 
 

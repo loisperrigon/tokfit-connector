@@ -8,13 +8,13 @@
     "tokfit-codex/kernel/cellule.py": "4fc8c2bad355d59ba8bb9d3015540bcca1dad7073476a79126d84b7f88d6fcdc",
     "tokfit-codex/kernel/compte.py": "6f27fcf7c701f28175913fcc9708218992a21f951e69899f4bd169e770864e2e",
     "tokfit-codex/kernel/kernel.py": "ddd627fec9afa71f34320cef6ac34cd0902d3945591eb6c9a76cfe12157019a0",
-    "tokfit-codex/kernel/output.py": "379b5967cf646faf0aff4312955cb7868487176a2d9739afba1e51839d442a58",
+    "tokfit-codex/kernel/output.py": "7591031c285d6bdafe86ac983862964258772edebf71fccd1ebc9c86eba5c3c4",
     "tokfit-codex/kernel/pack.py": "76321ad08ab1ffd40df3dd6a4683bacbf83244b6485b23ba0d936cb83735132a",
     "tokfit-codex/kernel/projet.py": "f478647506d37a38118e461f61c97abaa7705a48707d6e14810c972e3952fe85",
     "tokfit-codex/kernel/server.py": "4f1ba05a88d802b68c5560b0657ad468668124208260aa4bca50cf16a3a3a0bd",
     "tokfit-codex/kernel/serveurs_mcp.py": "57ef87861ab0c67315927e355a381135bc75caaa6f74ff62a014021a3e457083",
     "tokfit-codex/kernel/tubes.py": "014824115c37e53965caccb159cfca086f13d78c98ddad4c63a97ae6a55561ed",
-    "tokfit-codex/kernel/worker.py": "8aa5e36a8ff592903431cb15f8db86af598894a1f9c172e983e217b30fd8e993",
+    "tokfit-codex/kernel/worker.py": "fd8a050ba8c8db7663128025a512254addae8b0352ed8a39c05ea57b672b175f",
     "tokfit-codex/register_mcp.py": "93fdae7ac2d79b5992327ef04ae0573698862ce494177a25822e33fbb4ee8a52",
     "tokfit-codex/runtime/__init__.py": "d11f0914055826ac8ccbd4dacac925a16ffb64d0ad4e00586fac21ea296783cc",
     "tokfit-codex/runtime/antigravity_tools.py": "b71aeb93730a1c3f65023433651e4827df935dd8a10967149760ce00bdea1bf0",
@@ -25,5 +25,5 @@
     "tokfit-codex/runtime/process.py": "48c20f0566c158f8c80490f4720d014429cb8b8090e29c72ff2a49fc1e0a2439",
     "tokfit-codex/runtime/relay.py": "1125c3c8763c7c600d85904e6e65fc92f6de649d6bb49389452ec23c8f91c324"
   },
-  "version": "0.7.55"
+  "version": "0.7.56"
 }

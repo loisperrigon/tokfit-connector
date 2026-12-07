@@ -23,7 +23,8 @@ un délai dépassé finirait en arrêt forcé, l'état perdu.
 
 La sortie rendue est coupée à `<limite>`, plus les textes des outils de lecture qu'elle affiche (`__room__`,
 `kernel/output.py`) ; la sortie entière de la dernière
-cellule reste dans `_output`, à découper sans relancer. `fini()` (défini par
+cellule coupée reste dans `_output` (une cellule entière ne la remplace pas : `read(text=_output, start=…)` la
+lit page après page), à relire sans relancer. `fini()` (défini par
 l'amorce) écrit son résumé dans `__fini__` : il ne remonte que si la cellule
 s'est terminée sans exception, le dernier appel l'emporte. Les appels d'outils
 comptés par l'amorce (`__usage__`) remontent avec la réponse, puis repartent à zéro.
@@ -128,10 +129,11 @@ def executer(code: str, numero: int, espace: Dict[str, Any], limite: int) -> Dic
     finally:
         sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
     complete = capture.valeur()
-    espace["_output"] = espace["_sortie"] = complete  # `_sortie` : ancien nom, gardé en alias
     fini = espace.pop(FINI, None)
     usage = espace.pop(USAGE, None)
     sortie, marge = borne(complete, limite, espace.pop(PLACE, None), DANS_SORTIE)
+    if sortie != complete:
+        espace["_output"] = espace["_sortie"] = complete  # `_sortie` : ancien nom, gardé en alias
     return {"sortie": sortie, "ok": ok, "marge": marge,
             "fini": str(fini) if ok and fini is not None else None,
             "usage": {cle: n for cle, n in usage.items() if isinstance(cle, str) and type(n) is int}
