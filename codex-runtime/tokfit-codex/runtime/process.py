@@ -29,12 +29,12 @@ _FRAME_LIMIT = 16 * 1024
 # Global and exec options whose value can resemble a subcommand or --json.
 _VALUE_OPTIONS = frozenset(("-c", "--config", "--enable", "--disable", "-m", "--model", "-p", "--profile",
                             "-C", "--cd", "-i", "--image", "-s", "--sandbox", "-a", "--ask-for-approval",
-                            "--local-provider", "--add-dir", "--remote", "--remote-auth-token-env",
+                            "--local-provider", "--add-dir", "--remote", "--remote-auth-token-env", "--env",
                             "--output-schema", "-o", "--output-last-message", "--color", "--thread-source",
                             "--code-mode-host", "--cyber-access-program"))
 _GLOBAL_FLAGS = frozenset(("--strict-config", "--search", "--no-alt-screen", "--no-daemon", "--worktree",
                           "--oss", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox",
-                          "--dangerously-bypass-hook-trust"))
+                          "--dangerously-bypass-hook-trust", "--cloud"))
 
 
 def codex_output_mode(args: list[str]) -> str | None:

@@ -9,9 +9,11 @@ prévenu que son état est perdu.
 
 Un outil qui attend plus longtemps que le reste du délai (`shell(timeout_s=…)`…) le fait reculer, jusqu'à
 PROLONGEE_MAX depuis le début de la cellule (`kernel/cellule.py`) ; le délai affiché est alors celui atteint.
-Un client qui borne le temps d'un appel (`attente_max_s` : Claude Code passe un appel MCP en tâche de fond après
-120 s) reçoit la main avant : la cellule continue, état gardé, jusqu'à son propre délai ; l'appel suivant l'attend
-(borné de même), montre sa sortie, puis lance son propre code. Ce délai n'est vérifié qu'à cet appel suivant.
+Un client qui borne le temps d'un appel (`attente_max_s` : `claude -p` avec tâches de fond, qui passe un appel MCP
+en tâche de fond après 120 s et peut finir avant son résultat) reçoit la main avant : la cellule continue, état gardé,
+jusqu'à son propre délai ; l'appel suivant l'attend (borné de même), montre sa sortie, puis lance son propre code. Ce
+délai n'est vérifié qu'à cet appel suivant. En session interactive, l'appel tient jusqu'au bout (le client en
+rapporte le résultat, `Fond` de `kernel/server.py`). `annuler` interrompt la cellule d'un appel que le client annule.
 Une cellule coupée propose l'arrière-plan (`job`). Les travaux de fond s'arrêtent avec le noyau : redémarrage,
 fin de session.
 
@@ -521,6 +523,12 @@ class Noyau:
             reponse = self.lire(min(INTERRUPTION_TOUS_S, max(fin - time.monotonic(), 0.0)))
             if reponse is not None or time.monotonic() >= fin:
                 return reponse
+
+    def annuler(self) -> None:
+        """Le client a annulé l'appel de la cellule en cours : interrompue, état gardé ; appelé d'un autre fil que
+        celui qui l'attend, qui reçoit sa réponse (`KeyboardInterrupt`)."""
+        if self.debut is not None and self.processus is not None and not self.ferme:
+            self.interrompre()
 
     def interrompre(self) -> None:
         """Arrête la cellule en cours, l'état gardé : SIGINT, ou un octet sur le tube d'interruption."""

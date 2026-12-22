@@ -51,7 +51,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, MutableMapping, NamedTuple, Optional, Tuple, Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -84,16 +84,27 @@ TIMEOUT_TEXTE = (f"Timeout in seconds ({TIMEOUT_DEFAUT} by default, {TIMEOUT_MAX
                  f"(its own timeout_s: shell, verify…) extends it, up to {PROLONGEE_MAX} s in all.")
 ATTENTE_TEXTE = (" This client waits {} s at most per call: a longer cell keeps running in the kernel, and the next call "
                  "waits for it and shows its output.")
-# Claude Code passe en tâche de fond un appel MCP qui dure plus de 120 s (session interactive) : l'agent perd la main,
-# reçoit le résultat plus tard et relançait des sondages, parfois deux à la fois (constat du 28/11/2026, Claude Code
-# 2.1.332). `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` règle ce seuil, 0 le coupe ; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`
-# le coupe aussi ; sous `claude -p` (`CLAUDE_CODE_ENTRYPOINT` en `sdk-…`), il ne vaut qu'avec
-# `CLAUDE_AUTO_BACKGROUND_TASKS`. Un appel d'`agir` rend donc la main MARGE_CLIENT_S avant (moitié du seuil au plus) :
-# la cellule continue dans le noyau, l'appel suivant l'attend (`kernel/kernel.py`).
+FOND_TEXTE = (" This client moves a call still running after {} s to the background and brings you its output when it "
+              "ends: a long wait takes one call; don't call agir again to wait for it.")
+# Claude Code passe en tâche de fond un appel MCP qui dure plus de 120 s : `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` règle
+# ce seuil, 0 le coupe ; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` le coupe aussi ; sous `claude -p`
+# (`CLAUDE_CODE_ENTRYPOINT` en `sdk-…`), il ne vaut qu'avec `CLAUDE_AUTO_BACKGROUND_TASKS`. En session interactive,
+# le client rapporte le résultat à la fin de l'appel, comme un nouveau message qui réveille l'agent (mesuré le
+# 22/12/2026, Claude Code 2.1.347 : un seul tour de plus) : l'appel tient jusqu'au bout de la cellule. Le rendre
+# avant le seuil coûtait un appel vide toutes les 110 s, chacun relisant tout le contexte (25 pour une attente de
+# 22 min). Des notifications de progression ne retardent pas ce passage (même mesure). Sous `claude -p`, la session
+# peut finir avant le résultat, qui serait perdu : l'appel y rend la main MARGE_CLIENT_S avant (moitié du seuil au
+# plus), la cellule continue dans le noyau et l'appel suivant l'attend (`kernel/kernel.py`).
 FOND_CLAUDE_S = 120.0
 MARGE_CLIENT_S = 10.0
 OCCUPE = ("[another call to this kernel is still running (the client moved it to the background?): your code was not "
           "run; call agir again]")
+# Appel arrivé pendant une cellule que le client a passée en tâche de fond (session interactive) : refusé tout de
+# suite, l'attendre ne servirait à rien, son résultat viendra du client (constat du 28/11/2026 : des sondages, parfois
+# deux à la fois).
+OCCUPE_FOND = ("[an earlier call to agir is still running ({} s so far, its timeout: {} s): the client moved it to the "
+               "background and will bring you its output when it ends; your code was not run: don't call agir again "
+               "to wait for it, end your reply if nothing else is left]")
 ARRET_S = 2.0
 # Attente maximale de la réponse à `initialize` pour le lien et le paquet (cas ordinaire : service joignable,
 # clé déjà là, quelques centaines de ms, et le premier `tools/list` rend déjà l'outil) ; au-delà, le serveur répond
@@ -133,6 +144,14 @@ LIBERE = "[this agent's kernel was stopped after inactivity while other agents w
 log = logging.getLogger("tokfit.kernel")
 
 
+# Identifiant JSON-RPC d'une requête qu'on peut suivre (annulation) : chaîne ou entier.
+Ident = Union[str, int]
+
+
+def identifiant(valeur: object) -> bool:
+    return isinstance(valeur, (str, int)) and not isinstance(valeur, bool)
+
+
 def entier(env: Dict[str, str], nom: str, defaut: int) -> int:
     brut = env.get(nom, "").strip()
     if not brut:
@@ -149,11 +168,24 @@ def vrai(valeur: Optional[str]) -> bool:
     return (valeur or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def attente_du_client(env: Mapping[str, str]) -> Optional[float]:
-    """Secondes qu'un appel peut tenir avant que le client ne le passe en tâche de fond ; None : pas de borne."""
+class Fond(NamedTuple):
+    """Le client passe un appel en tâche de fond après `seuil_s` ; `rendre` : l'appel rend la main avant (`borne_s`),
+    la session pouvant finir avant le résultat ; sinon le client rapporte le résultat à la fin de l'appel."""
+    seuil_s: float
+    rendre: bool
+
+    @property
+    def borne_s(self) -> float:
+        """Temps qu'un appel tient chez le client avant le passage, marge comprise."""
+        return max(self.seuil_s - MARGE_CLIENT_S, self.seuil_s / 2)
+
+
+def fond_du_client(env: Mapping[str, str]) -> Optional[Fond]:
+    """Passage d'un appel en tâche de fond chez le client ; None : jamais (pas de borne)."""
     if env.get("CLAUDECODE") != "1" or vrai(env.get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS")):
         return None
-    if env.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk-") and not vrai(env.get("CLAUDE_AUTO_BACKGROUND_TASKS")):
+    sdk = env.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk-")
+    if sdk and not vrai(env.get("CLAUDE_AUTO_BACKGROUND_TASKS")):
         return None
     seuil = FOND_CLAUDE_S
     brut = env.get("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "").strip()
@@ -166,7 +198,7 @@ def attente_du_client(env: Mapping[str, str]) -> Optional[float]:
             if millisecondes <= 0:
                 return None
             seuil = millisecondes / 1000
-    return max(seuil - MARGE_CLIENT_S, seuil / 2)
+    return Fond(seuil, sdk)
 
 
 def code_amorce(paquet: Paquet) -> str:
@@ -220,8 +252,10 @@ class Compteur:
 
 
 def schema_outil(paquet: Paquet, native_tools: bool, codex: bool = False,
-                 attente_s: Optional[float] = None, mcp: str = "") -> Dict[str, Any]:
-    delai = TIMEOUT_TEXTE + (ATTENTE_TEXTE.format(int(attente_s)) if attente_s is not None else "")
+                 fond: Optional[Fond] = None, mcp: str = "") -> Dict[str, Any]:
+    delai = TIMEOUT_TEXTE
+    if fond is not None:
+        delai += ATTENTE_TEXTE.format(int(fond.borne_s)) if fond.rendre else FOND_TEXTE.format(round(fond.seuil_s))
     properties: Dict[str, Any] = {
         "code": {"type": "string", "description": "Python code; the value of the last expression is shown."},
         "timeout_s": {"type": "integer", "description": delai, "minimum": 1, "maximum": TIMEOUT_MAX},
@@ -302,6 +336,20 @@ class Poste:
     demarre: bool = False
     appels: int = 0
     dernier: float = 0.0
+    # Début de l'appel qui tient `verrou` ; None entre deux appels.
+    depuis: Optional[float] = None
+
+    def reste_avant(self, borne_s: float) -> float:
+        """Attente laissée à un appel qui arrive : jusqu'à ce que l'appel en cours atteigne `borne_s` (le client le
+        passe alors en tâche de fond)."""
+        depuis = self.depuis
+        return borne_s if depuis is None else max(borne_s - (time.monotonic() - depuis), 0.0)
+
+    def occupe(self) -> str:
+        """Refus d'un appel arrivé pendant une cellule passée en tâche de fond."""
+        depuis, debut = self.depuis, self.noyau.debut
+        ecoule = 0.0 if depuis is None else time.monotonic() - depuis
+        return OCCUPE_FOND.format(round(ecoule), round(ecoule if debut is None else self.noyau.echeance - debut))
 
 
 class Serveur:
@@ -318,7 +366,7 @@ class Serveur:
         self.antigravity = antigravity
         self.codex_client = codex
         self.native_tools = antigravity or codex
-        self.attente_claude = attente_du_client(env)
+        self.fond_claude = fond_du_client(env)
         owner, root = env.get(OWNER, ""), env.get(PLUGINS)
         self.native_readiness = (Readiness(root, int(owner))
                                  if antigravity and root and owner.isdecimal() and len(owner) < 12 else None)
@@ -336,6 +384,10 @@ class Serveur:
         self.postes: Dict[str, Poste] = {}
         self.liberes: set[str] = set()
         self.verrou = threading.Lock()
+        # Appels de `agir` en cours, par identifiant JSON-RPC : le poste dont la cellule tourne pour eux (None tant
+        # qu'ils attendent leur tour) ; ceux que le client a annulés (`notifications/cancelled`) n'ont pas de réponse.
+        self.demandes: Dict[Ident, Optional[Poste]] = {}
+        self.annules: set[Ident] = set()
 
     def repondre(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """La réponse JSON-RPC à un message ; None pour une notification."""
@@ -343,6 +395,9 @@ class Serveur:
         if "id" not in message:
             if methode == "notifications/initialized":
                 self.initialise.set()
+            elif methode == "notifications/cancelled":
+                params = message.get("params")
+                self.annuler(params.get("requestId") if isinstance(params, dict) else None)
             return None
         ident = message["id"]
         if methode == "initialize":
@@ -367,7 +422,7 @@ class Serveur:
             return self.resultat(ident, {"tools": outils})
         if methode == "tools/call":
             self.attendre_depart()
-            return self.appel(ident, message.get("params") or {})
+            return self.appel_suivi(ident, message.get("params") or {})
         return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": f"unknown method: {methode}"}}
 
     def antigravity_ready(self, listed: bool, *, catalog: bool = False) -> None:
@@ -417,17 +472,17 @@ class Serveur:
         return True
 
     @property
-    def attente_s(self) -> Optional[float]:
-        """Borne d'un appel chez le client : celle de Claude Code, jamais pour Codex ni Antigravity (lancés depuis une
-        session Claude Code, ils en héritent les variables)."""
-        return None if self.native_tools else self.attente_claude
+    def fond(self) -> Optional[Fond]:
+        """Passage d'un appel en tâche de fond chez le client : celui de Claude Code, jamais pour Codex ni Antigravity
+        (lancés depuis une session Claude Code, ils en héritent les variables)."""
+        return None if self.native_tools else self.fond_claude
 
     def outils(self) -> List[Dict[str, Any]]:
         """Les outils proposés maintenant : `agir` avec le paquet (sur un système où le noyau tourne, POSIX ou
         Windows), `compte` avec le lien (paquet reçu ou non)."""
         with self.etat:
             paquet = self.paquet
-        outils = [schema_outil(paquet, self.native_tools, self.codex_client, self.attente_s,
+        outils = [schema_outil(paquet, self.native_tools, self.codex_client, self.fond,
                                self.mcp.texte())] if paquet is not None and NOYAU_POSSIBLE else []
         if self.lien() is not None:
             outils.append(schema_compte())
@@ -480,6 +535,44 @@ class Serveur:
             self.postes.pop(agent).noyau.arreter()
             self.liberes.add(agent)
 
+    def appel_suivi(self, ident: Any, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """`appel`, que le client peut annuler (`annuler`) : sans réponse s'il l'a fait."""
+        if not identifiant(ident):
+            return self.appel(ident, params)
+        with self.verrou:
+            self.demandes[ident] = None
+        try:
+            reponse = self.appel(ident, params)
+        finally:
+            with self.verrou:
+                self.demandes.pop(ident, None)
+                annule = ident in self.annules
+                self.annules.discard(ident)
+        return None if annule else reponse
+
+    def annuler(self, ident: object) -> None:
+        """Le client a annulé l'appel `ident` (TaskStop d'un appel passé en tâche de fond, Échap) : la cellule qui
+        tourne pour lui est interrompue, état gardé ; un appel qui attend son tour ne lancera pas son code."""
+        if not identifiant(ident):
+            return
+        with self.verrou:
+            if ident not in self.demandes:
+                return
+            self.annules.add(ident)
+            poste = self.demandes[ident]
+        if poste is not None:
+            poste.noyau.annuler()
+
+    def commencer(self, ident: Any, poste: Poste) -> bool:
+        """L'appel `ident` a son tour sur `poste` : faux s'il a été annulé entre-temps."""
+        with self.verrou:
+            if identifiant(ident) and ident in self.demandes:
+                if ident in self.annules:
+                    return False
+                self.demandes[ident] = poste
+        poste.depuis = time.monotonic()
+        return True
+
     def appel(self, ident: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         if params.get("name") == "compte" and self.lien() is not None:
             arguments = params.get("arguments")
@@ -503,18 +596,23 @@ class Serveur:
         delai = min(max(delai, 1), TIMEOUT_MAX) if isinstance(delai, int) and not isinstance(delai, bool) else TIMEOUT_DEFAUT
         poste, libere = self.prendre(agent_de(arguments), dossier_de(arguments, self.cwd))
         try:
-            # Le temps passé à attendre un autre appel du même agent compte dans celui que le client laisse.
-            borne = self.attente_s
-            if not poste.verrou.acquire(timeout=-1 if borne is None else borne):
-                return self.texte(ident, OCCUPE, erreur=False)
+            # Le temps passé à attendre un autre appel du même agent compte dans celui que le client laisse ; un appel
+            # passé en tâche de fond par le client n'est pas attendu (`OCCUPE_FOND`).
+            fond = self.fond
+            attente_tour = -1.0 if fond is None else fond.borne_s if fond.rendre else poste.reste_avant(fond.borne_s)
+            if not poste.verrou.acquire(timeout=attente_tour):
+                return self.texte(ident, OCCUPE if fond is None or fond.rendre else poste.occupe(), erreur=False)
             try:
+                if not self.commencer(ident, poste):
+                    return self.texte(ident, "", erreur=False)  # annulé : la réponse n'est pas écrite
                 prefixe = LIBERE if libere else ""
                 if not poste.demarre:
                     poste.demarre = True
                     prefixe += poste.noyau.demarrer()
-                attente = None if borne is None else borne - (time.monotonic() - arrivee)
+                attente = fond.borne_s - (time.monotonic() - arrivee) if fond is not None and fond.rendre else None
                 execution = poste.noyau.executer(code, delai, faits_de(arguments), attente)
             finally:
+                poste.depuis = None
                 poste.verrou.release()
         except OSError:
             self.antigravity_ready(False)

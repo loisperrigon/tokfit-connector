@@ -92,8 +92,8 @@ ADDRESS = re.compile(r"(https://[^\s/?#@]+|http://(127\.0\.0\.1|localhost)(:\d{1
 MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,60}")
 SESSION_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 
-# Options de Codex suivies d'une valeur (codex --help, codex exec --help, 0.166.0).
-VALUED = {"-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env", "-i", "--image", "-m",
+# Options de Codex suivies d'une valeur (codex --help, codex exec --help, 0.177.4).
+VALUED = {"-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env", "--env", "-i", "--image", "-m",
           "--model", "--local-provider", "-p", "--profile", "-s", "--sandbox", "-C", "--cd", "--add-dir", "-a",
           "--ask-for-approval", "--thread-source", "--cyber-access-program", "--output-schema", "--color", "-o",
           "--output-last-message"}

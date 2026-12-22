@@ -1,17 +1,17 @@
 {
   "files": {
-    "launcher.py": "5cc63dda9f3fc54c9c9d3d70a29e903cd8092c3b54224c9773ccc696eef5a645",
+    "launcher.py": "f17da125404d5dad5a00f22c45b5be536efc172cd6b1f7052fe3fb0acf9cf6fb",
     "tokfit-codex/hooks/completion.py": "87a98873036fee30c9d87676c4537791a3c366b6f03abeb9c0f7bec657187bca",
     "tokfit-codex/kernel/__init__.py": "f90acf592fdb362fbce04e27b06e3cabd25c7e62bcd70a5a07f1aab40047f8dd",
     "tokfit-codex/kernel/antigravity_ready.py": "f67c66b18c5d5ddd23a1e31dd267c8a2e291fd9b058cca4845740879901d12d9",
     "tokfit-codex/kernel/autoupdate.py": "e9b1a7ceb4597c9bdf072aac5be4eb420952d6025e3f00ad30b67cbed2b7d0bf",
     "tokfit-codex/kernel/cellule.py": "4fc8c2bad355d59ba8bb9d3015540bcca1dad7073476a79126d84b7f88d6fcdc",
     "tokfit-codex/kernel/compte.py": "6f27fcf7c701f28175913fcc9708218992a21f951e69899f4bd169e770864e2e",
-    "tokfit-codex/kernel/kernel.py": "ddd627fec9afa71f34320cef6ac34cd0902d3945591eb6c9a76cfe12157019a0",
+    "tokfit-codex/kernel/kernel.py": "adbe461dc398631521f8ab7e0e62049d1d08ccc894e1481d5cb0f97ca7a1579b",
     "tokfit-codex/kernel/output.py": "7591031c285d6bdafe86ac983862964258772edebf71fccd1ebc9c86eba5c3c4",
     "tokfit-codex/kernel/pack.py": "76321ad08ab1ffd40df3dd6a4683bacbf83244b6485b23ba0d936cb83735132a",
     "tokfit-codex/kernel/projet.py": "f478647506d37a38118e461f61c97abaa7705a48707d6e14810c972e3952fe85",
-    "tokfit-codex/kernel/server.py": "4f1ba05a88d802b68c5560b0657ad468668124208260aa4bca50cf16a3a3a0bd",
+    "tokfit-codex/kernel/server.py": "a9fcc3b02941fd5a956c636af7f7fa817b4afe38a50e0e7d51334b6d25c9ecd4",
     "tokfit-codex/kernel/serveurs_mcp.py": "57ef87861ab0c67315927e355a381135bc75caaa6f74ff62a014021a3e457083",
     "tokfit-codex/kernel/tubes.py": "014824115c37e53965caccb159cfca086f13d78c98ddad4c63a97ae6a55561ed",
     "tokfit-codex/kernel/worker.py": "fd8a050ba8c8db7663128025a512254addae8b0352ed8a39c05ea57b672b175f",
@@ -22,8 +22,8 @@
     "tokfit-codex/runtime/cursor.py": "9c6ced4faf20d0132e36883c292e23f9a7a8de273e472fe9f2fe55166a257951",
     "tokfit-codex/runtime/finish.py": "c004aed67d184d9671938d2b95e1c778e0268b7524cc100fecdcd97551efcb74",
     "tokfit-codex/runtime/output.py": "20640161fe87e3ce3fe9766687ebbb6dd2fc93ab97dd7b17371e1e9031631542",
-    "tokfit-codex/runtime/process.py": "48c20f0566c158f8c80490f4720d014429cb8b8090e29c72ff2a49fc1e0a2439",
+    "tokfit-codex/runtime/process.py": "95754ed72c286d4304dd2d1ff2c8c736c1f37e8f614d036ff3b36fe7d4fe1d49",
     "tokfit-codex/runtime/relay.py": "1125c3c8763c7c600d85904e6e65fc92f6de649d6bb49389452ec23c8f91c324"
   },
-  "version": "0.7.56"
+  "version": "0.7.57"
 }
