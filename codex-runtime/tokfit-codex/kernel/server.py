@@ -59,7 +59,7 @@ from kernel.autoupdate import ensure_auto_update  # noqa: E402
 from kernel.antigravity_ready import OWNER, PLUGINS, Readiness  # noqa: E402
 from kernel.compte import compte, schema as schema_compte  # noqa: E402
 from kernel.cellule import PROLONGEE_MAX  # noqa: E402
-from kernel.kernel import TIMEOUT_MAX, Noyau  # noqa: E402
+from kernel.kernel import FINIE_APRES, TIMEOUT_MAX, Execution, Noyau, joindre  # noqa: E402
 from kernel.output import MAX_SORTIE  # noqa: E402
 from kernel.serveurs_mcp import Resume  # noqa: E402
 from kernel.pack import (  # noqa: E402
@@ -85,7 +85,7 @@ TIMEOUT_TEXTE = (f"Timeout in seconds ({TIMEOUT_DEFAUT} by default, {TIMEOUT_MAX
 ATTENTE_TEXTE = (" This client waits {} s at most per call: a longer cell keeps running in the kernel, and the next call "
                  "waits for it and shows its output.")
 FOND_TEXTE = (" This client moves a call still running after {} s to the background and brings you its output when it "
-              "ends: a long wait takes one call; don't call agir again to wait for it.")
+              "ends; a call to agir made meanwhile waits for it up to {} s, shows its output, then runs its own code.")
 # Claude Code passe en tâche de fond un appel MCP qui dure plus de 120 s : `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` règle
 # ce seuil, 0 le coupe ; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` le coupe aussi ; sous `claude -p`
 # (`CLAUDE_CODE_ENTRYPOINT` en `sdk-…`), il ne vaut qu'avec `CLAUDE_AUTO_BACKGROUND_TASKS`. En session interactive,
@@ -99,12 +99,15 @@ FOND_CLAUDE_S = 120.0
 MARGE_CLIENT_S = 10.0
 OCCUPE = ("[another call to this kernel is still running (the client moved it to the background?): your code was not "
           "run; call agir again]")
-# Appel arrivé pendant une cellule que le client a passée en tâche de fond (session interactive) : refusé tout de
-# suite, l'attendre ne servirait à rien, son résultat viendra du client (constat du 28/11/2026 : des sondages, parfois
-# deux à la fois).
-OCCUPE_FOND = ("[an earlier call to agir is still running ({} s so far, its timeout: {} s): the client moved it to the "
-               "background and will bring you its output when it ends; your code was not run: don't call agir again "
-               "to wait for it, end your reply if nothing else is left]")
+# Appel arrivé pendant une cellule que le client a passée en tâche de fond (session interactive) : il l'attend jusqu'à
+# sa propre borne, puis dit de rappeler. Le refuser tout de suite en conseillant de finir le tour laissait l'agent sans
+# moyen d'attendre dans son tour (constat du 23/12/2026 : un fil confié par un Pilote d'Alfie, fini avant la livraison).
+OCCUPE_FOND = ("[an earlier call to agir is still running ({} s so far, its timeout: {} s): your code was not run; call "
+               "agir again to keep waiting: the call that gets its turn shows its output, then runs its own code]")
+# Réponse, rapportée par le client, d'un appel passé en tâche de fond dont un appel suivant a montré la sortie.
+LEGUEE = "[output shown by a later call to agir]"
+# Attente de son tour par un appel dont la borne vient de passer alors qu'une cellule finie lui a laissé sa sortie.
+LEGUE_S = 1.0
 ARRET_S = 2.0
 # Attente maximale de la réponse à `initialize` pour le lien et le paquet (cas ordinaire : service joignable,
 # clé déjà là, quelques centaines de ms, et le premier `tools/list` rend déjà l'outil) ; au-delà, le serveur répond
@@ -170,7 +173,8 @@ def vrai(valeur: Optional[str]) -> bool:
 
 class Fond(NamedTuple):
     """Le client passe un appel en tâche de fond après `seuil_s` ; `rendre` : l'appel rend la main avant (`borne_s`),
-    la session pouvant finir avant le résultat ; sinon le client rapporte le résultat à la fin de l'appel."""
+    la session pouvant finir avant le résultat ; sinon le client rapporte le résultat à la fin de l'appel, et un appel
+    arrivé entre-temps l'attend jusqu'à `borne_s`."""
     seuil_s: float
     rendre: bool
 
@@ -255,7 +259,7 @@ def schema_outil(paquet: Paquet, native_tools: bool, codex: bool = False,
                  fond: Optional[Fond] = None, mcp: str = "") -> Dict[str, Any]:
     delai = TIMEOUT_TEXTE
     if fond is not None:
-        delai += ATTENTE_TEXTE.format(int(fond.borne_s)) if fond.rendre else FOND_TEXTE.format(round(fond.seuil_s))
+        delai += ATTENTE_TEXTE.format(int(fond.borne_s)) if fond.rendre else FOND_TEXTE.format(round(fond.seuil_s), int(fond.borne_s))
     properties: Dict[str, Any] = {
         "code": {"type": "string", "description": "Python code; the value of the last expression is shown."},
         "timeout_s": {"type": "integer", "description": delai, "minimum": 1, "maximum": TIMEOUT_MAX},
@@ -338,15 +342,47 @@ class Poste:
     dernier: float = 0.0
     # Début de l'appel qui tient `verrou` ; None entre deux appels.
     depuis: Optional[float] = None
+    # Session interactive : appels qui attendent leur tour, et sortie d'une cellule passée en tâche de fond chez le
+    # client, finie pendant qu'un autre appel attendait : l'appel qui prend son tour la montre (`garde` les protège).
+    attentes: int = 0
+    legue: Optional[Execution] = None
+    garde: threading.Lock = field(default_factory=threading.Lock)
 
-    def reste_avant(self, borne_s: float) -> float:
-        """Attente laissée à un appel qui arrive : jusqu'à ce que l'appel en cours atteigne `borne_s` (le client le
-        passe alors en tâche de fond)."""
-        depuis = self.depuis
-        return borne_s if depuis is None else max(borne_s - (time.monotonic() - depuis), 0.0)
+    def prendre_son_tour(self, attente_s: float, interactif: bool) -> bool:
+        """`verrou` pris dans `attente_s` (négatif : sans limite). En session interactive, l'appel compte parmi ceux
+        qui attendent, et une sortie laissée juste à sa borne lui donne encore `LEGUE_S`."""
+        if not interactif:
+            return self.verrou.acquire(timeout=attente_s)
+        with self.garde:
+            self.attentes += 1
+        try:
+            return self.verrou.acquire(timeout=attente_s) or (
+                self.legue is not None and self.verrou.acquire(timeout=LEGUE_S))
+        finally:
+            with self.garde:
+                self.attentes -= 1
+
+    def leguer(self, execution: Execution, duree_s: float) -> Execution:
+        """Fin d'un appel que le client a passé en tâche de fond (`verrou` tenu, `reprendre` fait) : si un autre appel
+        attend, il recevra cette sortie, et le client ne rapporte que `LEGUEE` ; sinon `execution` telle quelle. Les
+        appels d'outils restent comptés par ce premier appel."""
+        with self.garde:
+            if not self.attentes:
+                return execution
+            sortie = FINIE_APRES.format(round(duree_s)) + execution.sortie.rstrip("\n") + "\n"
+            self.legue = execution._replace(sortie=sortie, usage=None)
+        return Execution(LEGUEE, True, usage=execution.usage)
+
+    def reprendre(self, execution: Execution) -> Execution:
+        """`execution` précédée de la sortie laissée par une cellule passée en tâche de fond, s'il y en a une."""
+        with self.garde:
+            legue, self.legue = self.legue, None
+        if legue is None:
+            return execution
+        return joindre(legue, execution._replace(sortie=legue.sortie + "\n" + execution.sortie))
 
     def occupe(self) -> str:
-        """Refus d'un appel arrivé pendant une cellule passée en tâche de fond."""
+        """Réponse d'un appel arrivé pendant une cellule passée en tâche de fond, qui l'a attendue jusqu'à sa borne."""
         depuis, debut = self.depuis, self.noyau.debut
         ecoule = 0.0 if depuis is None else time.monotonic() - depuis
         return OCCUPE_FOND.format(round(ecoule), round(ecoule if debut is None else self.noyau.echeance - debut))
@@ -596,12 +632,12 @@ class Serveur:
         delai = min(max(delai, 1), TIMEOUT_MAX) if isinstance(delai, int) and not isinstance(delai, bool) else TIMEOUT_DEFAUT
         poste, libere = self.prendre(agent_de(arguments), dossier_de(arguments, self.cwd))
         try:
-            # Le temps passé à attendre un autre appel du même agent compte dans celui que le client laisse ; un appel
-            # passé en tâche de fond par le client n'est pas attendu (`OCCUPE_FOND`).
+            # Le temps passé à attendre un autre appel du même agent compte dans celui que le client laisse : borné
+            # pour ne pas passer à son tour en tâche de fond (`OCCUPE_FOND`, `Poste.legue`).
             fond = self.fond
-            attente_tour = -1.0 if fond is None else fond.borne_s if fond.rendre else poste.reste_avant(fond.borne_s)
-            if not poste.verrou.acquire(timeout=attente_tour):
-                return self.texte(ident, OCCUPE if fond is None or fond.rendre else poste.occupe(), erreur=False)
+            interactif = fond is not None and not fond.rendre
+            if not poste.prendre_son_tour(-1.0 if fond is None else fond.borne_s, interactif):
+                return self.texte(ident, poste.occupe() if interactif else OCCUPE, erreur=False)
             try:
                 if not self.commencer(ident, poste):
                     return self.texte(ident, "", erreur=False)  # annulé : la réponse n'est pas écrite
@@ -611,6 +647,13 @@ class Serveur:
                     prefixe += poste.noyau.demarrer()
                 attente = fond.borne_s - (time.monotonic() - arrivee) if fond is not None and fond.rendre else None
                 execution = poste.noyau.executer(code, delai, faits_de(arguments), attente)
+                if prefixe:
+                    execution, prefixe = execution._replace(sortie=prefixe + execution.sortie), ""
+                if interactif:
+                    execution = poste.reprendre(execution)
+                    duree = time.monotonic() - arrivee
+                    if fond is not None and duree >= fond.seuil_s:
+                        execution = poste.leguer(execution, duree)
             finally:
                 poste.depuis = None
                 poste.verrou.release()
