@@ -35,7 +35,13 @@ sans cet argument va au noyau du fil principal. Les appels de `python`
 tournent chacun dans un fil : deux agents travaillent en même temps, un même
 agent un appel à la suite de l'autre. Au-delà de `TOKFIT_KERNEL_MAX_AGENTS`
 noyaux (8 par défaut), celui du sous-agent inactif depuis le plus longtemps est
-arrêté ; s'il revient, on le prévient que son état est perdu.
+arrêté ; s'il revient, on le prévient que son état est perdu. Un noyau sans appel
+depuis `TOKFIT_KERNEL_IDLE_S` (une heure par défaut), ou depuis
+`TOKFIT_KERNEL_HEAVY_IDLE_S` (10 min) s'il occupe au moins
+`TOKFIT_KERNEL_HEAVY_MB` (512 Mo), s'arrête aussi, fil principal compris
+(`Serveur.balayer`) : jamais pendant une cellule, ni tant qu'il garde un travail de
+fond vivant ; son agent l'apprend à l'appel suivant, et le noyau repart dans le
+dossier où il était.
 
 Bibliothèque standard seulement, Python 3.9+.
 """
@@ -149,6 +155,17 @@ PRINCIPAL = "main"
 AGENT_LONGUEUR_MAX = 128
 NOYAUX_MAX = 8
 LIBERE = "[this agent's kernel was stopped after inactivity while other agents were working: state lost]\n"
+# Noyaux inactifs (audit mémoire du Mac de Lois, 23/12/2026 : 9,3 Go pour ~80 sessions ouvertes, dont 57 depuis plus
+# de 24 h ; chaque noyau gardait ses données, fil principal compris, tant que la session restait ouverte) : arrêtés
+# après INACTIF_S sans appel, ou INACTIF_LOURD_S s'ils occupent au moins LOURD_MO (`Serveur.balayer`), vérifiés tous
+# les BALAYAGE_S au plus ; la sonde du noyau (ses travaux de fond, son dossier) attend SONDE_S au plus.
+INACTIF_S = 3600
+INACTIF_LOURD_S = 600
+LOURD_MO = 512
+BALAYAGE_S = 60.0
+SONDE_S = 5.0
+ENDORMI = ("[kernel stopped after {} min without a call, to free memory{}: variables and imports lost, files on disk "
+           "kept; restarted in its last working directory]\n")
 log = logging.getLogger("tokfit.kernel")
 
 
@@ -225,21 +242,33 @@ def code_amorce(paquet: Paquet) -> str:
 
 
 class Compteur:
-    """Appels par outil en attente d'envoi ; un envoi raté les garde pour le suivant."""
+    """Appels par outil en attente d'envoi, envoyés par un seul fil : les cellules finies pendant un envoi partent
+    ensemble au suivant. Un fil par cellule s'empilait face à un service lent (mesuré le 23/12/2026 : 51 fils pour
+    100 cellules, et 58 Mo que le serveur gardait une fois les fils finis). Un envoi raté les garde pour le suivant."""
 
     def __init__(self, vers: Optional[Lien]) -> None:
         self.vers = vers
         self.attente: Counter[str] = Counter()
         self.verrou = threading.Lock()
-        self.envois: list[threading.Thread] = []
+        self.reveil = threading.Event()
+        self.fin = threading.Event()
+        self.fil: Optional[threading.Thread] = None
 
     def ajouter(self, appels: Dict[str, int]) -> None:
         with self.verrou:
             self.attente.update(appels)
-            self.envois = [envoi for envoi in self.envois if envoi.is_alive()]
-            envoi = threading.Thread(target=self.envoyer, name="compteurs-outils", daemon=True)
-            self.envois.append(envoi)
-        envoi.start()
+            if self.fil is None and not self.fin.is_set():
+                self.fil = threading.Thread(target=self.boucle, name="compteurs-outils", daemon=True)
+                self.fil.start()
+        self.reveil.set()
+
+    def boucle(self) -> None:
+        while True:
+            self.reveil.wait()
+            self.reveil.clear()
+            if self.fin.is_set():
+                return
+            self.envoyer()
 
     def envoyer(self, delai_s: float = 5.0) -> None:
         with self.verrou:
@@ -252,11 +281,13 @@ class Compteur:
                 self.attente.update(lot)
 
     def finir(self, delai_s: float) -> None:
-        """À l'arrêt : attend les envois en cours, puis envoie le reste."""
+        """À l'arrêt : attend l'envoi en cours, puis envoie le reste."""
         with self.verrou:
-            envois = list(self.envois)
-        for envoi in envois:
-            envoi.join(delai_s)
+            fil = self.fil
+            self.fin.set()
+        self.reveil.set()
+        if fil is not None:
+            fil.join(delai_s)
         self.envoyer(delai_s)
 
 
@@ -373,6 +404,11 @@ class Poste:
             if reste <= 0 or (depuis is not None and time.monotonic() - depuis >= seuil_s):
                 return "annexe"
 
+    def au_repos(self) -> bool:
+        """Aucun appel en cours ni en attente, et chacun de ses noyaux lancé et entre deux cellules (verrou du serveur
+        tenu)."""
+        return self.demarre and self.appels == 0 and all(noyau.au_repos() for noyau in self.noyaux())
+
     def en_annexe(self) -> str:
         """Ligne qui précède la sortie d'un appel de l'annexe : le mode d'emploi la première fois pour la cellule en
         cours du noyau principal, puis une ligne courte."""
@@ -389,11 +425,20 @@ class Poste:
         return [self.noyau] + ([self.annexe] if self.annexe is not None else [])
 
 
+class Libere(NamedTuple):
+    """Noyau d'un agent arrêté entre deux de ses appels : ce que son appel suivant lui dit, et le dossier où il était."""
+    message: str
+    dossier: Optional[str] = None
+
+
 class Serveur:
     def __init__(self, env: Dict[str, str], paquet: Optional[Paquet], vers: Optional[Lien] = None,
                  *, antigravity: bool = False, codex: bool = False) -> None:
         self.max_sortie = entier(env, "TOKFIT_KERNEL_MAX_OUTPUT", MAX_SORTIE)
         self.noyaux_max = entier(env, "TOKFIT_KERNEL_MAX_AGENTS", NOYAUX_MAX)
+        self.inactif_s = entier(env, "TOKFIT_KERNEL_IDLE_S", INACTIF_S)
+        self.inactif_lourd_s = entier(env, "TOKFIT_KERNEL_HEAVY_IDLE_S", INACTIF_LOURD_S)
+        self.lourd_mo = entier(env, "TOKFIT_KERNEL_HEAVY_MB", LOURD_MO)
         self.env = env
         self.vers = vers
         # Clés que le service a refusées (401, 403) : `lien` passe à la suivante.
@@ -419,7 +464,7 @@ class Serveur:
         self.premier.set()
         self.depart = time.monotonic()
         self.postes: Dict[str, Poste] = {}
-        self.liberes: set[str] = set()
+        self.liberes: Dict[str, Libere] = {}
         self.verrou = threading.Lock()
         # Appels de `agir` en cours, par identifiant JSON-RPC : le noyau où leur cellule tourne (None tant qu'ils
         # attendent leur tour) ; ceux que le client a annulés (`notifications/cancelled`) n'ont pas de réponse.
@@ -540,22 +585,24 @@ class Serveur:
         if self.initialise.is_set():
             sortie.ecrire(LISTE_CHANGEE)
 
-    def prendre(self, agent: str, dossier: Optional[str] = None) -> tuple[Poste, bool]:
-        """Le poste de l'agent, créé au besoin (noyau démarré dans `dossier`), réservé jusqu'à `rendre` ;
-        vrai si son noyau avait été arrêté."""
+    def prendre(self, agent: str, dossier: Optional[str] = None) -> tuple[Poste, str]:
+        """Le poste de l'agent, créé au besoin (noyau démarré dans le dossier où l'avait laissé un noyau arrêté
+        entre-temps, sinon dans `dossier`), réservé jusqu'à `rendre` ; et ce qu'on dit à l'agent si son noyau avait
+        été arrêté (vide sinon)."""
         assert self.amorce is not None
         with self.verrou:
             poste = self.postes.get(agent)
-            libere = False
+            libere = None
             if poste is None:
-                poste = Poste(Noyau(self.amorce, self.max_sortie, dossier or self.cwd, self.vers))
+                libere = self.liberes.pop(agent, None)
+                ancien = libere.dossier if libere is not None else None
+                depart = ancien if ancien is not None and os.path.isdir(ancien) else dossier
+                poste = Poste(Noyau(self.amorce, self.max_sortie, depart or self.cwd, self.vers))
                 self.postes[agent] = poste
-                libere = agent in self.liberes
-                self.liberes.discard(agent)
                 self.liberer_en_trop(agent)
             poste.appels += 1
             poste.dernier = time.monotonic()
-            return poste, libere
+            return poste, "" if libere is None else libere.message
 
     def rendre(self, poste: Poste) -> None:
         with self.verrou:
@@ -564,14 +611,61 @@ class Serveur:
 
     def liberer_en_trop(self, garde: str) -> None:
         """Au-delà du plafond, arrête les noyaux des sous-agents inactifs, le plus ancien d'abord (verrou tenu) ; une
-        cellule qui a rendu la main et tourne encore (`Noyau.rendue`) n'est pas inactive."""
+        cellule qui a rendu la main et tourne encore (`Noyau.rendue`) n'est pas inactive, ni un noyau qui gardait un
+        travail de fond à sa dernière réponse."""
         libres = sorted((poste.dernier, agent) for agent, poste in self.postes.items()
-                        if agent not in (garde, PRINCIPAL) and poste.appels == 0 and not poste.noyau.rendue)
+                        if agent not in (garde, PRINCIPAL) and poste.appels == 0 and not poste.noyau.rendue
+                        and not any(noyau.groupes for noyau in poste.noyaux()))
         while len(self.postes) > self.noyaux_max and libres:
             _, agent = libres.pop(0)
             for noyau in self.postes.pop(agent).noyaux():
                 noyau.arreter()
-            self.liberes.add(agent)
+            self.liberes[agent] = Libere(LIBERE)
+
+    def balayer(self, maintenant: Optional[float] = None) -> List[str]:
+        """Arrête les noyaux sans appel depuis `inactif_s`, ou depuis `inactif_lourd_s` s'ils occupent au moins
+        `lourd_mo` (noyau principal et annexe d'un agent ensemble) ; rend leurs agents. Jamais un noyau dont une cellule
+        tourne (appel en cours ou en attente, cellule rendue avant son délai ou sourde à l'interruption), ni celui qui
+        garde un travail de fond vivant ou ne répond pas à la sonde. Son agent l'apprend à l'appel suivant (`ENDORMI`),
+        et son noyau repart dans son dossier."""
+        maintenant = time.monotonic() if maintenant is None else maintenant
+        with self.verrou:
+            candidats = [(agent, poste, maintenant - poste.dernier) for agent, poste in self.postes.items()
+                         if poste.au_repos()
+                         and maintenant - poste.dernier >= min(self.inactif_s, self.inactif_lourd_s)]
+        arretes: List[str] = []
+        for agent, poste, inactif in candidats:
+            memoires = [noyau.memoire_mo() for noyau in poste.noyaux()]
+            memoire = sum(mo for mo in memoires if mo is not None)
+            lourd = any(mo is not None for mo in memoires) and memoire >= self.lourd_mo
+            if inactif < self.inactif_s and not (lourd and inactif >= self.inactif_lourd_s):
+                continue
+            # Les verrous du poste écartent tout appel de ses noyaux pendant la sonde ; un appel arrivé entre-temps
+            # (son compte d'appels, relu sous le verrou du serveur) le garde.
+            verrous = [poste.verrou, poste.verrou_annexe]
+            pris = [verrou for verrou in verrous if verrou.acquire(blocking=False)]
+            try:
+                if len(pris) < len(verrous):
+                    continue
+                sondes = [noyau.sonder(SONDE_S) for noyau in poste.noyaux()]
+                if any(sonde is None or sonde.travaux for sonde in sondes):
+                    continue
+                with self.verrou:
+                    if self.postes.get(agent) is not poste or not poste.au_repos():
+                        continue
+                    self.postes.pop(agent)
+                    taille = f" ({memoire} MB)" if lourd else ""
+                    dossier = sondes[0].dossier if sondes[0] is not None else None
+                    self.liberes[agent] = Libere(ENDORMI.format(max(1, round(inactif / 60)), taille), dossier)
+                for noyau in poste.noyaux():
+                    noyau.arreter()
+                arretes.append(agent)
+            finally:
+                for verrou in pris:
+                    verrou.release()
+        if arretes:
+            log.info("noyaux inactifs arrêtés : %d", len(arretes))
+        return arretes
 
     def appel_suivi(self, ident: Any, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """`appel`, que le client peut annuler (`annuler`) : sans réponse s'il l'a fait."""
@@ -671,7 +765,7 @@ class Serveur:
                     if not self.commencer(ident, poste.noyau):
                         return self.texte(ident, "", erreur=False)  # annulé : la réponse n'est pas écrite
                     poste.depuis = arrivee
-                    prefixe = LIBERE if libere else ""
+                    prefixe = libere
                     if not poste.demarre:
                         poste.demarre = True
                         prefixe += poste.noyau.demarrer()
@@ -790,6 +884,16 @@ def rattraper(serveur: Serveur, arret: threading.Event, annoncer: Callable[[], N
         log.warning("paquet du noyau toujours indisponible après %.0f s : outil non proposé pour cette session", borne_s)
 
 
+def balayer_en_fond(serveur: Serveur, arret: threading.Event) -> None:
+    """Arrête les noyaux inactifs (`Serveur.balayer`) à intervalles réguliers, jusqu'à la fin de la session."""
+    pas_s = max(1.0, min(BALAYAGE_S, serveur.inactif_s / 4, serveur.inactif_lourd_s / 4))
+    while not arret.wait(pas_s):
+        try:
+            serveur.balayer()
+        except Exception:  # noqa: BLE001 - le fil ne doit pas mourir : journalisé, réessayé au pas suivant
+            log.exception("arrêt des noyaux inactifs en échec")
+
+
 def reprise(environ: MutableMapping[str, str]) -> Tuple[bool, str]:
     """Session déjà ouverte par le lanceur, et la demande qu'il a lue ; retirées de l'environnement."""
     ouverte = bool(environ.pop(REPRISE, ""))
@@ -832,6 +936,7 @@ def main() -> None:
     rattrapage = threading.Thread(target=rattraper, args=(serveur, arret, lambda: serveur.annoncer(sortie)),
                                   name="lien-et-paquet", daemon=True)
     rattrapage.start()
+    threading.Thread(target=balayer_en_fond, args=(serveur, arret), name="noyaux-inactifs", daemon=True).start()
     appels: List[threading.Thread] = []
 
     def traiter(ligne: str) -> Optional[Dict[str, Any]]:

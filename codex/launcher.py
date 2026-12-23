@@ -45,6 +45,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import datetime
+import functools
 import hashlib
 import json
 import os
@@ -460,6 +461,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+@functools.lru_cache(maxsize=1)
+def opener() -> urllib.request.OpenerDirector:
+    """Un seul ouvreur par lancement, comme `opener` de runtime/completion.py : un par requête faisait grossir le
+    processus d'environ 0,15 Mo à chaque envoi (cycle handlers et contexte TLS, mesuré le 23/12/2026)."""
+    return urllib.request.build_opener(NoRedirect())
+
+
 def post(to: Link, path: str, body: object, timeout: float, shows_notice: bool = False) -> Reply:
     """POST JSON borné dans le temps (total) ; None sur toute erreur réseau ou lenteur. `shows_notice` :
     la réponse peut porter le message de fin d'essai, que l'appelant montre (`trial_notice`)."""
@@ -470,11 +478,12 @@ def post(to: Link, path: str, body: object, timeout: float, shows_notice: bool =
 
     def call() -> None:
         try:
-            with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+            with opener().open(request, timeout=timeout) as response:
                 result[0] = (response.status, response.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as error:
             # Corps gardé (borné) : une réponse 402 porte le message de fin d'essai.
-            result[0] = (error.code, error.read(65536).decode("utf-8", "replace"))
+            with error:
+                result[0] = (error.code, error.read(65536).decode("utf-8", "replace"))
         except (OSError, ValueError):
             # Injoignable ou réponse cassée : l'appelant garde le réglage.
             result[0] = None

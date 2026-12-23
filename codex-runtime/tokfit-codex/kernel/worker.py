@@ -8,7 +8,8 @@ s'efface de `sys.path` et de `sys.modules` (`cacher_le_plugin`).
 Les requêtes arrivent sur un tube dédié (une ligne JSON `{"code": …, "timeout_s": …}`, plus `faits` : les faits du
 fil principal que lit `delegate()`, `kernel/pack.py`), les
 réponses repartent sur un autre (`{"sortie": …, "ok": …, "fini": …, "groupes": …}`, précédées des
-prolongations de la cellule, `kernel/cellule.py`) : stdin est fermé,
+prolongations de la cellule, `kernel/cellule.py`) ; entre deux cellules, la sonde du pilote (`cellule.REQUETE_SONDE`)
+reçoit `{"sonde": true, "dossier": …, "groupes": …}` sans qu'aucune cellule ne tourne. stdin est fermé,
 donc `input()` lève EOFError au lieu de lire le protocole, et les `print` du
 code vont dans une capture bornée, jamais dans le tube des réponses.
 
@@ -39,7 +40,7 @@ import signal
 import sys
 import traceback
 from types import CodeType, TracebackType
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, TextIO, Tuple
 
 RACINE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, RACINE)
@@ -180,6 +181,9 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
             continue  # SIGINT arrivé après la fin de la cellule : rien à interrompre.
         if not ligne:
             return
+        if ligne.strip() == cellule.REQUETE_SONDE:
+            repondre(reponses, {cellule.SONDE: True, cellule.DOSSIER: dossier_courant()})
+            continue
         numero += 1
         try:
             requete = json.loads(ligne)
@@ -191,14 +195,27 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
             reponse = {"sortie": "KeyboardInterrupt\n", "ok": False}
         finally:
             cellule.finir()
-        # Cellule finie : une interruption encore renvoyée par le pilote ne coupe pas la réponse en cours d'écriture.
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
-            reponse[cellule.GROUPES] = cellule.groupes()
-            reponses.write(json.dumps(reponse, ensure_ascii=False) + "\n")
-            reponses.flush()
-        finally:
-            signal.signal(signal.SIGINT, signal.default_int_handler)
+        repondre(reponses, reponse)
+
+
+def repondre(reponses: TextIO, reponse: Dict[str, Any]) -> None:
+    """Écrit `reponse` avec les travaux de fond encore vivants. Cellule finie : une interruption encore renvoyée par
+    le pilote ne coupe pas la réponse en cours d'écriture."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        reponse[cellule.GROUPES] = cellule.groupes()
+        reponses.write(json.dumps(reponse, ensure_ascii=False) + "\n")
+        reponses.flush()
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+def dossier_courant() -> Optional[str]:
+    """Le dossier courant du noyau ; None s'il a été retiré (worktree supprimé)."""
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
 
 
 if __name__ == "__main__":

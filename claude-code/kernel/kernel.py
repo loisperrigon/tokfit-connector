@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from kernel import tubes
-from kernel.cellule import GROUPES, PROLONGE, PROLONGEE_MAX
+from kernel.cellule import DOSSIER, GROUPES, PROLONGE, PROLONGEE_MAX, REQUETE_SONDE, SONDE
 from kernel.output import MAX_SORTIE, marge_valide, tronque
 from kernel.pack import Lien, environnement_du_noyau
 from kernel.projet import suivi_par_git
@@ -142,6 +142,30 @@ class Execution(NamedTuple):
     # Images montrées par `look` (`{"data": base64, "mimeType": …}`), rendues en blocs image.
     images: Optional[List[Dict[str, str]]] = None
     cell_response: bool = False
+
+
+class Sonde(NamedTuple):
+    """Réponse du noyau à la sonde (`Noyau.sonder`) : un travail de fond vivant, et son dossier courant."""
+    travaux: bool
+    dossier: Optional[str]
+
+
+def memoire_residente_mo(pid: int) -> Optional[int]:
+    """Mémoire résidente du processus `pid`, en Mo : /proc sous Linux, `ps` ailleurs sous POSIX (macOS) ; None sous
+    Windows, ou si elle ne se lit pas (processus parti)."""
+    if tubes.WINDOWS:
+        return None
+    try:
+        if Path("/proc/self/status").exists():
+            for ligne in Path(f"/proc/{pid}/status").read_text(encoding="ascii", errors="replace").splitlines():
+                if ligne.startswith("VmRSS:"):
+                    return int(ligne.split()[1]) // 1024
+            return None
+        sortie = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=SONDE_NOYAU_S).stdout.strip()
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return None
+    return int(sortie) // 1024 if sortie.isdigit() else None
 
 
 def creer_shims(dossier: Path, secours: str = sys.executable) -> Path:
@@ -541,10 +565,48 @@ class Noyau:
         except OSError:
             pass  # noyau mort : la lecture qui suit le dira
 
+    def au_repos(self) -> bool:
+        """Vrai entre deux cellules : noyau lancé, aucune cellule en cours, rendue avant son délai ni sourde."""
+        return (self.processus is not None and not self.ferme and self.debut is None and not self.rendue
+                and not self.en_cours)
+
+    def sonder(self, delai_s: float) -> Optional[Sonde]:
+        """Entre deux cellules, l'appelant seul à parler au noyau : ses travaux de fond encore vivants et son dossier
+        courant ; None s'il n'est pas au repos ou ne répond pas dans `delai_s` (sa réponse tardive sera ignorée).
+        Un noyau mort n'a plus de travail."""
+        if not self.au_repos():
+            return None
+        assert self.processus is not None
+        if self.processus.poll() is not None:
+            return Sonde(False, None)
+        fin = time.monotonic() + delai_s
+        try:
+            self.ecrire(REQUETE_SONDE)
+            reponse = self.ligne(fin)
+            while reponse is not None and SONDE not in reponse:
+                reponse = self.ligne(fin)  # prolongation tardive d'une cellule finie : sans effet
+        except NoyauMort:
+            return Sonde(False, None)
+        if reponse is None:
+            return None
+        groupes = reponse.get(GROUPES)
+        self.groupes = [groupe for groupe in groupes if type(groupe) is int and groupe > 0] \
+            if isinstance(groupes, list) else []
+        dossier = reponse.get(DOSSIER)
+        return Sonde(bool(self.groupes), dossier if isinstance(dossier, str) else None)
+
+    def memoire_mo(self) -> Optional[int]:
+        """Mémoire résidente du processus du noyau (sans ses travaux de fond), en Mo ; None si elle ne se lit pas."""
+        return None if self.processus is None else memoire_residente_mo(self.processus.pid)
+
     def envoyer(self, code: str, timeout_s: int, faits: Optional[Dict[str, Any]] = None) -> None:
-        assert self.requetes is not None
         requete: Dict[str, Any] = {"code": code, "timeout_s": timeout_s, **({"faits": faits} if faits is not None else {})}
-        donnees = (json.dumps(requete, ensure_ascii=False) + "\n").encode("utf-8")
+        self.ecrire(json.dumps(requete, ensure_ascii=False))
+
+    def ecrire(self, ligne: str) -> None:
+        """Une requête sur le tube du noyau ; NoyauMort s'il est fermé."""
+        assert self.requetes is not None
+        donnees = (ligne + "\n").encode("utf-8")
         try:
             while donnees:
                 donnees = donnees[os.write(self.requetes, donnees):]
@@ -561,6 +623,8 @@ class Noyau:
             fin = min(fin, rendre)
         while True:
             reponse = self.ligne(fin)
+            if reponse is not None and SONDE in reponse:
+                continue  # réponse d'une sonde arrivée après son délai (`sonder`) : rien de la cellule
             if reponse is None or PROLONGE not in reponse:
                 break
             duree = reponse[PROLONGE]

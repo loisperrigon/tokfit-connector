@@ -25,7 +25,7 @@ from typing import Any, Collection, Dict, List, MutableMapping, NamedTuple, Opti
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "hooks"))
 
-from completion import link, store_folder  # noqa: E402
+from completion import link, opener, store_folder  # noqa: E402
 
 DELAI_S = 5.0
 # Délai d'une demande de paquet après la première : en arrière-plan, rien n'attend dessus.
@@ -120,16 +120,12 @@ def poster(vers: Lien, chemin: str, corps: object, delai_s: float = DELAI_S) -> 
 
 def demander(vers: Lien, chemin: str, corps: object = None, delai_s: float = DELAI_S) -> object:
     """GET au service sans `corps`, POST JSON avec ; OSError (dont HTTPError) ou ValueError en cas d'échec."""
-    class SansRedirection(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req: urllib.request.Request, fp: object, code: int, msg: str,
-                             headers: object, newurl: str) -> None:
-            return None
     adresse, cle = vers
     entetes = {"Authorization": "Bearer " + cle, "Accept-Encoding": "gzip"}
     if corps is not None:
         entetes["Content-Type"] = "application/json"
     requete = urllib.request.Request(adresse + chemin, None if corps is None else json.dumps(corps).encode(), entetes)
-    with urllib.request.build_opener(SansRedirection()).open(requete, timeout=delai_s) as reponse:
+    with opener().open(requete, timeout=delai_s) as reponse:
         return json.loads(corps_de(reponse))
 
 

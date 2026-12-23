@@ -12,7 +12,9 @@ l'attente, une boucle d'appels courts à `shell` (attendre un serveur qui ne dé
 chaque tour et tournait jusqu'à PROLONGEE_MAX au lieu du délai demandé.
 
 Les travaux de fond (`job`) sont suivis ici (`suivre`) : leurs groupes de processus encore vivants partent avec
-chaque réponse (`groupes`), et le pilote les arrête avec le noyau (fin de session, redémarrage).
+chaque réponse (`groupes`), et le pilote les arrête avec le noyau (fin de session, redémarrage). Entre deux cellules,
+la sonde du pilote (`REQUETE_SONDE`) les relit (un travail fini est alors attendu, sans zombie compté vivant) : un
+noyau qui en garde un vivant n'est jamais arrêté pour inactivité (`Serveur.balayer` de `kernel/server.py`).
 
 Servis par le service, les outils de départ cherchent ce module dans `sys.modules` : sous un connecteur qui ne
 l'a pas, ils attendent sans prolonger et les travaux de fond survivent au noyau.
@@ -31,6 +33,11 @@ PROLONGEE_MAX = 1800  # durée la plus longue d'une cellule prolongée par ses o
 MARGE_S = 5.0  # l'outil rend son résultat avant l'échéance : sa propre attente finit MARGE_S plus tôt
 PROLONGE = "prolonge"
 GROUPES = "groupes"
+# Sonde du noyau entre deux cellules (`Noyau.sonder`) : cette ligne exacte sur le tube des requêtes ; le worker rend
+# ses travaux de fond encore vivants (`GROUPES`) et son dossier courant (`DOSSIER`), sans lancer de cellule.
+SONDE = "sonde"
+DOSSIER = "dossier"
+REQUETE_SONDE = json.dumps({SONDE: True})
 
 _canal: Optional[TextIO] = None
 _debut: Optional[float] = None

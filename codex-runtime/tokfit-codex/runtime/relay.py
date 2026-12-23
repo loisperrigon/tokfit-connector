@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from runtime import finish
 from runtime.output import OutputPolicy, shorten_request
 from runtime.process import codex_output_mode, report_tokfit, run_child
-from runtime.completion import NoRedirect, levers_off, relay_address, hook_args as completion_hook_args
+from runtime.completion import levers_off, opener, relay_address, hook_args as completion_hook_args
 
 Json = dict[str, object]
 MAX_REQUEST = 16 * 1024 * 1024
@@ -227,7 +227,7 @@ def post(url: str, token: str, body: Json, timeout: float = 3.0) -> Json | None:
     request = urllib.request.Request(url, json.dumps(body).encode(),
                                      {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+        with opener().open(request, timeout=timeout) as response:
             value = json.loads(response.read(MAX_EVENT))
             return value if isinstance(value, dict) else None
     except urllib.error.HTTPError as error:
