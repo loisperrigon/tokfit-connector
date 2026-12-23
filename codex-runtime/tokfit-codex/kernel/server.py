@@ -51,7 +51,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, MutableMapping, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Mapping, MutableMapping, NamedTuple, Optional, Tuple, Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -59,7 +59,7 @@ from kernel.autoupdate import ensure_auto_update  # noqa: E402
 from kernel.antigravity_ready import OWNER, PLUGINS, Readiness  # noqa: E402
 from kernel.compte import compte, schema as schema_compte  # noqa: E402
 from kernel.cellule import PROLONGEE_MAX  # noqa: E402
-from kernel.kernel import FINIE_APRES, TIMEOUT_MAX, Execution, Noyau, joindre  # noqa: E402
+from kernel.kernel import TIMEOUT_MAX, Execution, Noyau  # noqa: E402
 from kernel.output import MAX_SORTIE  # noqa: E402
 from kernel.serveurs_mcp import Resume  # noqa: E402
 from kernel.pack import (  # noqa: E402
@@ -85,7 +85,7 @@ TIMEOUT_TEXTE = (f"Timeout in seconds ({TIMEOUT_DEFAUT} by default, {TIMEOUT_MAX
 ATTENTE_TEXTE = (" This client waits {} s at most per call: a longer cell keeps running in the kernel, and the next call "
                  "waits for it and shows its output.")
 FOND_TEXTE = (" This client moves a call still running after {} s to the background and brings you its output when it "
-              "ends; a call to agir made meanwhile waits for it up to {} s, shows its output, then runs its own code.")
+              "ends; a call to agir made meanwhile runs at once in a side kernel (same helpers, not your variables).")
 # Claude Code passe en tâche de fond un appel MCP qui dure plus de 120 s : `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` règle
 # ce seuil, 0 le coupe ; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` le coupe aussi ; sous `claude -p`
 # (`CLAUDE_CODE_ENTRYPOINT` en `sdk-…`), il ne vaut qu'avec `CLAUDE_AUTO_BACKGROUND_TASKS`. En session interactive,
@@ -99,15 +99,20 @@ FOND_CLAUDE_S = 120.0
 MARGE_CLIENT_S = 10.0
 OCCUPE = ("[another call to this kernel is still running (the client moved it to the background?): your code was not "
           "run; call agir again]")
-# Appel arrivé pendant une cellule que le client a passée en tâche de fond (session interactive) : il l'attend jusqu'à
-# sa propre borne, puis dit de rappeler. Le refuser tout de suite en conseillant de finir le tour laissait l'agent sans
-# moyen d'attendre dans son tour (constat du 23/12/2026 : un fil confié par un Pilote d'Alfie, fini avant la livraison).
-OCCUPE_FOND = ("[an earlier call to agir is still running ({} s so far, its timeout: {} s): your code was not run; call "
-               "agir again to keep waiting: the call that gets its turn shows its output, then runs its own code]")
-# Réponse, rapportée par le client, d'un appel passé en tâche de fond dont un appel suivant a montré la sortie.
-LEGUEE = "[output shown by a later call to agir]"
-# Attente de son tour par un appel dont la borne vient de passer alors qu'une cellule finie lui a laissé sa sortie.
-LEGUE_S = 1.0
+# Appel arrivé pendant une cellule que le client a passée en tâche de fond (session interactive) : son code tourne tout
+# de suite dans un noyau annexe. L'attendre jusqu'à sa propre borne puis dire de rappeler faisait sonder l'agent
+# (constat du 23/12/2026 : une cinquantaine d'appels vides dans une session, 16 d'affilée pendant un déploiement de
+# 30 min, chacun relisant tout le contexte) ; le refuser en conseillant de finir le tour le laissait sans rien faire.
+# Le mode d'emploi est dit au premier appel de l'annexe pour cette cellule, une ligne courte ensuite.
+ANNEXE = ("[an earlier call to agir is still running ({} s so far, its timeout: {} s): its output comes back to you on its "
+          "own, as a message, when it ends, even after your turn ends, so don't call agir to wait for it. Your code ran "
+          "meanwhile in a side kernel (same helpers, not your variables). Once nothing else is left, end your turn, "
+          "saying what you are waiting for: that output wakes you up]\n")
+ANNEXE_ENCORE = "[side kernel: the earlier call to agir is still running ({} s so far)]\n"
+ANNEXE_OCCUPEE = ("[an earlier call to agir and a side call are both still running: your code was not run; their output "
+                  "comes back to you on its own, as a message, when they end]")
+# Pas de l'attente de son tour en session interactive : l'appel qui tient le noyau a-t-il passé le seuil du client ?
+PAS_TOUR_S = 0.1
 ARRET_S = 2.0
 # Attente maximale de la réponse à `initialize` pour le lien et le paquet (cas ordinaire : service joignable,
 # clé déjà là, quelques centaines de ms, et le premier `tools/list` rend déjà l'outil) ; au-delà, le serveur répond
@@ -332,60 +337,56 @@ def dossier_de(arguments: Dict[str, Any], defaut: str) -> str:
     return defaut
 
 
+Tour = Literal["tour", "annexe", "occupe"]
+
+
 @dataclass
 class Poste:
-    """Le noyau d'un agent : un appel à la fois (`verrou`) ; `appels` en cours ou en attente le protègent de l'arrêt."""
+    """Le noyau d'un agent : un appel à la fois (`verrou`) ; `appels` en cours ou en attente le protègent de l'arrêt.
+    Session interactive : pendant une cellule que le client a passée en tâche de fond, les appels suivants tournent dans
+    un noyau annexe (`annexe`, un appel à la fois : `verrou_annexe`), gardé jusqu'à l'arrêt du poste (ses travaux de
+    fond avec lui)."""
     noyau: Noyau
     verrou: threading.Lock = field(default_factory=threading.Lock)
     demarre: bool = False
     appels: int = 0
     dernier: float = 0.0
-    # Début de l'appel qui tient `verrou` ; None entre deux appels.
+    # Arrivée de l'appel qui tient `verrou` (le client compte son seuil depuis elle) ; None entre deux appels.
     depuis: Optional[float] = None
-    # Session interactive : appels qui attendent leur tour, et sortie d'une cellule passée en tâche de fond chez le
-    # client, finie pendant qu'un autre appel attendait : l'appel qui prend son tour la montre (`garde` les protège).
-    attentes: int = 0
-    legue: Optional[Execution] = None
-    garde: threading.Lock = field(default_factory=threading.Lock)
+    annexe: Optional[Noyau] = None
+    verrou_annexe: threading.Lock = field(default_factory=threading.Lock)
+    # Arrivée de l'appel en tâche de fond dont l'annexe a déjà dit le mode d'emploi (`ANNEXE`).
+    annoncee: Optional[float] = None
 
-    def prendre_son_tour(self, attente_s: float, interactif: bool) -> bool:
-        """`verrou` pris dans `attente_s` (négatif : sans limite). En session interactive, l'appel compte parmi ceux
-        qui attendent, et une sortie laissée juste à sa borne lui donne encore `LEGUE_S`."""
-        if not interactif:
-            return self.verrou.acquire(timeout=attente_s)
-        with self.garde:
-            self.attentes += 1
-        try:
-            return self.verrou.acquire(timeout=attente_s) or (
-                self.legue is not None and self.verrou.acquire(timeout=LEGUE_S))
-        finally:
-            with self.garde:
-                self.attentes -= 1
+    def prendre_son_tour(self, attente_s: float, seuil_s: Optional[float]) -> Tour:
+        """`verrou` pris dans `attente_s` (négatif : sans limite) : "tour" ; sinon "occupe". En session interactive
+        (`seuil_s`), l'attente s'arrête dès que l'appel qui le tient a passé le seuil du client : "annexe", comme au
+        bout de `attente_s`, l'appel passant sinon lui-même en tâche de fond sans avoir rien fait."""
+        if seuil_s is None:
+            return "tour" if self.verrou.acquire(timeout=attente_s) else "occupe"
+        fin = time.monotonic() + attente_s
+        while True:
+            reste = fin - time.monotonic()
+            if self.verrou.acquire(timeout=max(0.0, min(PAS_TOUR_S, reste))):
+                return "tour"
+            depuis = self.depuis
+            if reste <= 0 or (depuis is not None and time.monotonic() - depuis >= seuil_s):
+                return "annexe"
 
-    def leguer(self, execution: Execution, duree_s: float) -> Execution:
-        """Fin d'un appel que le client a passé en tâche de fond (`verrou` tenu, `reprendre` fait) : si un autre appel
-        attend, il recevra cette sortie, et le client ne rapporte que `LEGUEE` ; sinon `execution` telle quelle. Les
-        appels d'outils restent comptés par ce premier appel."""
-        with self.garde:
-            if not self.attentes:
-                return execution
-            sortie = FINIE_APRES.format(round(duree_s)) + execution.sortie.rstrip("\n") + "\n"
-            self.legue = execution._replace(sortie=sortie, usage=None)
-        return Execution(LEGUEE, True, usage=execution.usage)
-
-    def reprendre(self, execution: Execution) -> Execution:
-        """`execution` précédée de la sortie laissée par une cellule passée en tâche de fond, s'il y en a une."""
-        with self.garde:
-            legue, self.legue = self.legue, None
-        if legue is None:
-            return execution
-        return joindre(legue, execution._replace(sortie=legue.sortie + "\n" + execution.sortie))
-
-    def occupe(self) -> str:
-        """Réponse d'un appel arrivé pendant une cellule passée en tâche de fond, qui l'a attendue jusqu'à sa borne."""
+    def en_annexe(self) -> str:
+        """Ligne qui précède la sortie d'un appel de l'annexe : le mode d'emploi la première fois pour la cellule en
+        cours du noyau principal, puis une ligne courte."""
         depuis, debut = self.depuis, self.noyau.debut
-        ecoule = 0.0 if depuis is None else time.monotonic() - depuis
-        return OCCUPE_FOND.format(round(ecoule), round(ecoule if debut is None else self.noyau.echeance - debut))
+        if depuis is None:
+            return ""  # finie entre-temps : son résultat est déjà parti
+        ecoule = round(time.monotonic() - depuis)
+        if self.annoncee == depuis:
+            return ANNEXE_ENCORE.format(ecoule)
+        self.annoncee = depuis
+        return ANNEXE.format(ecoule, round(ecoule if debut is None else self.noyau.echeance - debut))
+
+    def noyaux(self) -> List[Noyau]:
+        return [self.noyau] + ([self.annexe] if self.annexe is not None else [])
 
 
 class Serveur:
@@ -420,9 +421,9 @@ class Serveur:
         self.postes: Dict[str, Poste] = {}
         self.liberes: set[str] = set()
         self.verrou = threading.Lock()
-        # Appels de `agir` en cours, par identifiant JSON-RPC : le poste dont la cellule tourne pour eux (None tant
-        # qu'ils attendent leur tour) ; ceux que le client a annulés (`notifications/cancelled`) n'ont pas de réponse.
-        self.demandes: Dict[Ident, Optional[Poste]] = {}
+        # Appels de `agir` en cours, par identifiant JSON-RPC : le noyau où leur cellule tourne (None tant qu'ils
+        # attendent leur tour) ; ceux que le client a annulés (`notifications/cancelled`) n'ont pas de réponse.
+        self.demandes: Dict[Ident, Optional[Noyau]] = {}
         self.annules: set[Ident] = set()
 
     def repondre(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -568,7 +569,8 @@ class Serveur:
                         if agent not in (garde, PRINCIPAL) and poste.appels == 0 and not poste.noyau.rendue)
         while len(self.postes) > self.noyaux_max and libres:
             _, agent = libres.pop(0)
-            self.postes.pop(agent).noyau.arreter()
+            for noyau in self.postes.pop(agent).noyaux():
+                noyau.arreter()
             self.liberes.add(agent)
 
     def appel_suivi(self, ident: Any, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -595,19 +597,37 @@ class Serveur:
             if ident not in self.demandes:
                 return
             self.annules.add(ident)
-            poste = self.demandes[ident]
-        if poste is not None:
-            poste.noyau.annuler()
+            noyau = self.demandes[ident]
+        if noyau is not None:
+            noyau.annuler()
 
-    def commencer(self, ident: Any, poste: Poste) -> bool:
-        """L'appel `ident` a son tour sur `poste` : faux s'il a été annulé entre-temps."""
+    def commencer(self, ident: Any, noyau: Noyau) -> bool:
+        """L'appel `ident` a son tour sur `noyau` : faux s'il a été annulé entre-temps."""
         with self.verrou:
             if identifiant(ident) and ident in self.demandes:
                 if ident in self.annules:
                     return False
-                self.demandes[ident] = poste
-        poste.depuis = time.monotonic()
+                self.demandes[ident] = noyau
         return True
+
+    def a_cote(self, ident: Any, poste: Poste, code: str, delai: int, faits: Optional[Dict[str, Any]],
+               attente_s: float) -> Optional[Execution]:
+        """Code d'un appel arrivé pendant une cellule que le client a passée en tâche de fond : dans l'annexe du poste,
+        démarrée au besoin, après l'appel qui l'occupe s'il finit dans `attente_s` ; None : appel annulé."""
+        if not poste.verrou_annexe.acquire(timeout=max(0.0, attente_s)):
+            return Execution(ANNEXE_OCCUPEE, True)
+        try:
+            tete = poste.en_annexe()
+            if poste.annexe is None:
+                assert self.amorce is not None
+                poste.annexe = Noyau(self.amorce, self.max_sortie, poste.noyau.cwd, self.vers)
+                tete += poste.annexe.demarrer()
+            if not self.commencer(ident, poste.annexe):
+                return None
+            execution = poste.annexe.executer(code, delai, faits)
+        finally:
+            poste.verrou_annexe.release()
+        return execution._replace(sortie=tete + execution.sortie)
 
     def appel(self, ident: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         if params.get("name") == "compte" and self.lien() is not None:
@@ -633,30 +653,35 @@ class Serveur:
         poste, libere = self.prendre(agent_de(arguments), dossier_de(arguments, self.cwd))
         try:
             # Le temps passé à attendre un autre appel du même agent compte dans celui que le client laisse : borné
-            # pour ne pas passer à son tour en tâche de fond (`OCCUPE_FOND`, `Poste.legue`).
+            # pour ne pas passer à son tour en tâche de fond ; en session interactive, l'annexe prend le relais (`ANNEXE`).
             fond = self.fond
-            interactif = fond is not None and not fond.rendre
-            if not poste.prendre_son_tour(-1.0 if fond is None else fond.borne_s, interactif):
-                return self.texte(ident, poste.occupe() if interactif else OCCUPE, erreur=False)
-            try:
-                if not self.commencer(ident, poste):
+            seuil = fond.seuil_s if fond is not None and not fond.rendre else None
+            tour = poste.prendre_son_tour(-1.0 if fond is None else fond.borne_s, seuil)
+            if tour == "occupe":
+                return self.texte(ident, OCCUPE, erreur=False)
+            if tour == "annexe":
+                assert fond is not None
+                a_cote = self.a_cote(ident, poste, code, delai, faits_de(arguments),
+                                     fond.borne_s - (time.monotonic() - arrivee))
+                if a_cote is None:
                     return self.texte(ident, "", erreur=False)  # annulé : la réponse n'est pas écrite
-                prefixe = LIBERE if libere else ""
-                if not poste.demarre:
-                    poste.demarre = True
-                    prefixe += poste.noyau.demarrer()
-                attente = fond.borne_s - (time.monotonic() - arrivee) if fond is not None and fond.rendre else None
-                execution = poste.noyau.executer(code, delai, faits_de(arguments), attente)
-                if prefixe:
-                    execution, prefixe = execution._replace(sortie=prefixe + execution.sortie), ""
-                if interactif:
-                    execution = poste.reprendre(execution)
-                    duree = time.monotonic() - arrivee
-                    if fond is not None and duree >= fond.seuil_s:
-                        execution = poste.leguer(execution, duree)
-            finally:
-                poste.depuis = None
-                poste.verrou.release()
+                execution, prefixe = a_cote, ""
+            else:
+                try:
+                    if not self.commencer(ident, poste.noyau):
+                        return self.texte(ident, "", erreur=False)  # annulé : la réponse n'est pas écrite
+                    poste.depuis = arrivee
+                    prefixe = LIBERE if libere else ""
+                    if not poste.demarre:
+                        poste.demarre = True
+                        prefixe += poste.noyau.demarrer()
+                    attente = fond.borne_s - (time.monotonic() - arrivee) if fond is not None and fond.rendre else None
+                    execution = poste.noyau.executer(code, delai, faits_de(arguments), attente)
+                    if prefixe:
+                        execution, prefixe = execution._replace(sortie=prefixe + execution.sortie), ""
+                finally:
+                    poste.depuis = None
+                    poste.verrou.release()
         except OSError:
             self.antigravity_ready(False)
             raise
@@ -690,14 +715,16 @@ class Serveur:
         with self.verrou:
             postes = list(self.postes.values())
         for poste in postes:
-            poste.noyau.fermer()
+            for noyau in poste.noyaux():
+                noyau.fermer()
 
     def arreter(self) -> None:
         """Après `fermer` et la fin des appels en cours : libère tubes et dossiers des noyaux."""
         with self.verrou:
             postes = [poste for poste in self.postes.values() if poste.appels == 0]
         for poste in postes:
-            poste.noyau.arreter()
+            for noyau in poste.noyaux():
+                noyau.arreter()
 
     @staticmethod
     def resultat(ident: Any, valeur: Dict[str, Any]) -> Dict[str, Any]:
