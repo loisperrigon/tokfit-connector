@@ -4,8 +4,8 @@ Délai dépassé : SIGINT (la cellule s'arrête, l'état reste), renvoyé pendan
 un délai de grâce ; une cellule qui l'ignore encore (appel en C, interruption
 attrapée) continue, l'état gardé : l'appel suivant l'attend jusqu'à son propre
 délai, en renvoyant SIGINT, et ne redémarre le noyau qu'ensuite. Noyau
-mort (crash, `os._exit`) : redémarrage, l'amorce rejouée, et le modèle est
-prévenu que son état est perdu.
+mort (crash, `os._exit`, mémoire épuisée) : redémarrage, l'amorce rejouée, et le modèle lit la sortie déjà écrite
+par la cellule (aperçus du worker), la cause (signal ou code, mémoire maximale) et les noms perdus (`Noyau.mort`).
 
 Un outil qui attend plus longtemps que le reste du délai (`shell(timeout_s=…)`…) le fait reculer, jusqu'à
 PROLONGEE_MAX depuis le début de la cellule (`kernel/cellule.py`) ; le délai affiché est alors celui atteint.
@@ -48,10 +48,12 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from kernel import tubes
-from kernel.cellule import DOSSIER, GROUPES, PROLONGE, PROLONGEE_MAX, REQUETE_SONDE, SONDE
+from kernel.cellule import (
+    AMORCE, APERCU, DOSSIER, GROUPES, IMPORTS, PROLONGE, PROLONGEE_MAX, REQUETE_SONDE, SONDE, VARIABLES,
+)
 from kernel.output import MAX_SORTIE, marge_valide, tronque
 from kernel.pack import Lien, environnement_du_noyau
 from kernel.projet import suivi_par_git
@@ -61,6 +63,16 @@ TIMEOUT_MAX = 600  # délai le plus long d'une cellule (`timeout_s` de l'outil)
 GRACE_S = 5.0
 INTERRUPTION_TOUS_S = 0.5
 REDEMARRE = "[kernel restarted: state lost]"
+# Noyau mort (retour d'un client du 24/12/2026 : 2 965 images d'une vidéo chargées en liste, ~18 Go, puis seulement
+# REDEMARRE, sans cause ni sortie, un tour perdu à deviner) : sa sortie déjà écrite (aperçus du worker), la cause
+# (signal ou code, mémoire maximale du processus mort et mémoire disponible) et les noms à redéfinir.
+MORT = "[kernel died: {}]"
+SANS_MEMOIRE = "likely out of memory: load less at once (iterate, batch, or memory-map the data)"
+SIGKILL_SEUL = "sent by the system's out-of-memory killer or by another process"
+PERDUS = "\n[names to define again: {}]"
+# Part de la mémoire disponible atteinte par un noyau tué par SIGKILL pour que la mort soit dite « out of memory ».
+PART_SANS_MEMOIRE = 0.5
+FIN_DU_MORT_S = 2.0  # attente de la fin du processus dont le tube s'est fermé
 TOURNE_ENCORE = ("[cell still running after {} s: it ignores the interrupt (long call in C, or KeyboardInterrupt "
                  "caught); state kept, the next call waits for it up to its timeout_s, then restarts the kernel]")
 FINIE_ENFIN = "[previous cell stopped; its output:]\n"
@@ -166,6 +178,96 @@ def memoire_residente_mo(pid: int) -> Optional[int]:
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
         return None
     return int(sortie) // 1024 if sortie.isdigit() else None
+
+
+def fin_du_processus(processus: "subprocess.Popen[bytes]", delai_s: float = FIN_DU_MORT_S) \
+        -> Tuple[Optional[int], Optional[int]]:
+    """Le processus mort (son tube fermé) attendu au plus `delai_s` : son code de retour (négatif : tué par ce signal)
+    et sa mémoire résidente maximale en Mo (`wait4`, POSIX) ; None pour ce qui ne se sait pas (toujours vivant,
+    Windows, déjà attendu ailleurs)."""
+    if not tubes.WINDOWS:
+        fin = time.monotonic() + delai_s
+        while True:
+            try:
+                pid, statut, usage = os.wait4(processus.pid, os.WNOHANG)
+            except ChildProcessError:
+                break  # déjà attendu par Popen : son code seul
+            if pid:
+                processus.returncode = os.waitstatus_to_exitcode(statut)
+                octets = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)  # octets sous macOS, Ko ailleurs
+                return processus.returncode, octets // 2 ** 20
+            if time.monotonic() >= fin:
+                return None, None
+            time.sleep(0.02)
+    try:
+        return processus.wait(delai_s), None
+    except subprocess.TimeoutExpired:
+        return None, None
+
+
+def limite_du_cgroup_mo() -> Optional[int]:
+    """Linux : la plus basse limite `memory.max` du cgroup v2 de ce processus et de ses parents, en Mo ; None sans
+    limite ou hors cgroup v2."""
+    try:
+        chemin = next((ligne[3:] for ligne in Path("/proc/self/cgroup").read_text().splitlines()
+                       if ligne.startswith("0::")), None)
+    except OSError:
+        return None
+    if chemin is None:
+        return None
+    dossier = Path("/sys/fs/cgroup") / chemin.strip().lstrip("/")
+    limites = []
+    for niveau in (dossier, *dossier.parents):
+        try:
+            valeur = (niveau / "memory.max").read_text().strip()
+        except OSError:
+            valeur = ""
+        if valeur.isdigit():
+            limites.append(int(valeur) // 2 ** 20)
+        if niveau == Path("/sys/fs/cgroup"):
+            break
+    return min(limites) if limites else None
+
+
+def memoire_disponible_mo() -> Optional[int]:
+    """Mémoire que le noyau peut prendre, en Mo : la mémoire physique, ou la limite du cgroup si elle est plus basse ;
+    None si rien ne se lit (Windows)."""
+    try:
+        physique: Optional[int] = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2 ** 20
+    except (AttributeError, ValueError, OSError):
+        physique = None
+    tailles = [taille for taille in (physique, limite_du_cgroup_mo()) if taille]
+    return min(tailles) if tailles else None
+
+
+def taille_mo(mo: int) -> str:
+    return f"{mo / 1024:.1f} GB" if mo >= 1024 else f"{mo} MB"
+
+
+def cause_de_mort(code: Optional[int], pic_mo: Optional[int], disponible_mo: Optional[int]) -> str:
+    """La mort d'un noyau en une ligne : signal ou code de sortie, mémoire maximale, et l'épuisement de la mémoire
+    quand un SIGKILL suit un pic d'au moins PART_SANS_MEMOIRE de la mémoire disponible."""
+    if code is None:
+        parts = ["cause unknown"]
+    elif code < 0:
+        try:
+            nom = signal.Signals(-code).name
+        except ValueError:
+            nom = str(-code)
+        parts = [f"killed by signal {nom}"]
+    else:
+        parts = [f"exited with code {code:#x}" if code > 0xFFFF else f"exited with code {code}"]
+    if pic_mo is not None:
+        parts.append(f"peak memory {taille_mo(pic_mo)}"
+                     + (f" of {taille_mo(disponible_mo)} available" if disponible_mo else ""))
+    if code == -getattr(signal, "SIGKILL", 9):
+        sans_memoire = pic_mo is not None and disponible_mo is not None and pic_mo >= disponible_mo * PART_SANS_MEMOIRE
+        parts.append(SANS_MEMOIRE if sans_memoire else SIGKILL_SEUL)
+    return "; ".join(parts)
+
+
+def noms_valides(noms: object) -> List[str]:
+    return [nom for nom in noms if isinstance(nom, str)] if isinstance(noms, list) else []
 
 
 def creer_shims(dossier: Path, secours: str = sys.executable) -> Path:
@@ -353,6 +455,11 @@ class Noyau:
         # Faux tant que le noyau lancé n'a rendu aucune réponse : mort avant, sur le Python du projet, il repasse sur
         # celui du serveur.
         self.eprouve = False
+        # Dernier aperçu de la sortie de la cellule en cours (`cellule.APERCU`), montré si le noyau meurt.
+        self.apercu = ""
+        # Noms définis par le modèle selon la dernière réponse (hors amorce), cités si le noyau meurt.
+        self.variables: List[str] = []
+        self.imports: List[str] = []
 
     def demarrer(self) -> str:
         """Lance le noyau et rejoue l'amorce ; rend ce que l'amorce a écrit."""
@@ -395,9 +502,11 @@ class Noyau:
         self.requetes, self.reponses, self.tampon = ecriture_parent, lire_en_fond(lecture_parent), b""
         self.en_cours = self.eprouve = self.rendue = False
         self.debut = None
+        self.apercu = ""
+        self.variables, self.imports = [], []
         if not self.amorce:
             return ""
-        return self.executer(self.amorce, 120).sortie
+        return self.executer(self.amorce, 120, amorce=True).sortie
 
     def arreter(self) -> None:
         self.arreter_travaux()
@@ -432,9 +541,10 @@ class Noyau:
         return TRAVAUX_ARRETES.format(len(groupes)) if groupes else ""
 
     def executer(self, code: str, timeout_s: int, faits: Optional[Dict[str, Any]] = None,
-                 attente_max_s: Optional[float] = None) -> Execution:
+                 attente_max_s: Optional[float] = None, amorce: bool = False) -> Execution:
         """Lance `code`, `timeout_s` au plus (ses outils le prolongent) ; l'appel rend la main au bout
-        d'`attente_max_s` s'il est donné, la cellule continuant alors jusqu'à son délai (voir le module)."""
+        d'`attente_max_s` s'il est donné, la cellule continuant alors jusqu'à son délai (voir le module). `amorce` :
+        le code est l'amorce, ses noms ne sont pas ceux du modèle."""
         if self.ferme:
             return Execution(ARRETE, False)
         if self.processus is None:
@@ -442,13 +552,14 @@ class Noyau:
         rendre = None if attente_max_s is None else time.monotonic() + max(attente_max_s, 0.0)
         prefixe = ""
         precedente: Optional[Execution] = None
+        lance = False
         try:
             if self.en_cours:
                 attente = float(timeout_s) if rendre is None else min(float(timeout_s), self.reste(rendre))
                 sourde = self.interrompre_jusqu_a(attente)
                 if sourde is None:
                     log.warning("cellule toujours sourde à SIGINT après %s s de plus : redémarrage", round(attente))
-                    sortie = f"{TOUJOURS_SOURD.format(round(attente))}\n{REDEMARRE}{self.arreter_travaux()}"
+                    sortie = f"{TOUJOURS_SOURD.format(round(attente))}\n{REDEMARRE}{self.arreter_travaux()}{self.perdus()}"
                     return Execution(tronque(f"{sortie}\n{self.demarrer()}".rstrip("\n"), self.max_sortie), False)
                 self.en_cours = False
                 prefixe = FINIE_ENFIN + str(sourde["sortie"]).rstrip("\n") + "\n\n"
@@ -473,8 +584,10 @@ class Noyau:
                                + precedente.sortie.rstrip("\n") + "\n\n")
             debut = time.monotonic()
             self.debut, self.echeance = debut, debut + timeout_s
+            self.apercu = ""
             try:
-                self.envoyer(code, timeout_s, faits)
+                self.envoyer(code, timeout_s, faits, amorce)
+                lance = True
                 reponse = self.attendre(rendre)
             except BaseException:
                 self.debut = None
@@ -496,13 +609,29 @@ class Noyau:
         except NoyauMort:
             if self.ferme:
                 return Execution(ARRETE, False)
-            log.warning("noyau mort pendant une cellule : redémarrage")
-            sortie = REDEMARRE + self.arreter_travaux()
+            sortie = self.mort(prefixe, lance)
             if not self.eprouve and self.python != sys.executable:
                 log.warning("noyau mort avant sa première réponse sur %s : Python du serveur", self.python)
                 self.python = sys.executable
-        amorce = self.demarrer()
-        return Execution(tronque(f"{sortie}\n{amorce}".rstrip("\n"), self.max_sortie), False)
+        relance = self.demarrer()
+        return Execution(tronque(f"{sortie}\n{relance}".rstrip("\n"), self.max_sortie), False)
+
+    def mort(self, prefixe: str, lance: bool) -> str:
+        """Le noyau est mort : ce que le modèle en lit, avant le redémarrage (sortie déjà rendue par l'appel, aperçu
+        de la cellule, cause, travaux de fond arrêtés, noms perdus) ; `lance` : son code a été envoyé."""
+        assert self.processus is not None
+        code, pic_mo = fin_du_processus(self.processus)
+        cause = cause_de_mort(code, pic_mo, memoire_disponible_mo() if pic_mo is not None else None)
+        log.warning("noyau mort (%s) : redémarrage", cause)
+        apercu = self.apercu.rstrip("\n")
+        return (prefixe + (apercu + "\n" if apercu else "") + MORT.format(cause) + ("" if lance else NON_LANCE)
+                + "\n" + REDEMARRE + self.arreter_travaux() + self.perdus())
+
+    def perdus(self) -> str:
+        """Les noms définis par le modèle, perdus avec le noyau ; vide s'il n'y en avait pas."""
+        parts = ([", ".join(self.variables)] if self.variables else []) \
+            + ([f"imports {', '.join(self.imports)}"] if self.imports else [])
+        return PERDUS.format("; ".join(parts)) if parts else ""
 
     @staticmethod
     def reste(rendre: float) -> float:
@@ -599,8 +728,9 @@ class Noyau:
         """Mémoire résidente du processus du noyau (sans ses travaux de fond), en Mo ; None si elle ne se lit pas."""
         return None if self.processus is None else memoire_residente_mo(self.processus.pid)
 
-    def envoyer(self, code: str, timeout_s: int, faits: Optional[Dict[str, Any]] = None) -> None:
-        requete: Dict[str, Any] = {"code": code, "timeout_s": timeout_s, **({"faits": faits} if faits is not None else {})}
+    def envoyer(self, code: str, timeout_s: int, faits: Optional[Dict[str, Any]] = None, amorce: bool = False) -> None:
+        requete: Dict[str, Any] = {"code": code, "timeout_s": timeout_s, **({"faits": faits} if faits is not None else {}),
+                                   **({AMORCE: True} if amorce else {})}
         self.ecrire(json.dumps(requete, ensure_ascii=False))
 
     def ecrire(self, ligne: str) -> None:
@@ -625,6 +755,10 @@ class Noyau:
             reponse = self.ligne(fin)
             if reponse is not None and SONDE in reponse:
                 continue  # réponse d'une sonde arrivée après son délai (`sonder`) : rien de la cellule
+            if reponse is not None and APERCU in reponse:
+                apercu = reponse[APERCU]
+                self.apercu = apercu if isinstance(apercu, str) else self.apercu
+                continue
             if reponse is None or PROLONGE not in reponse:
                 break
             duree = reponse[PROLONGE]
@@ -637,6 +771,8 @@ class Noyau:
             groupes = reponse.get(GROUPES)
             self.groupes = [groupe for groupe in groupes if type(groupe) is int and groupe > 0] \
                 if isinstance(groupes, list) else []
+            if VARIABLES in reponse:
+                self.variables, self.imports = noms_valides(reponse[VARIABLES]), noms_valides(reponse.get(IMPORTS))
         return reponse
 
     def ligne(self, fin: float) -> Optional[dict[str, object]]:

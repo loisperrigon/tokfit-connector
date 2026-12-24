@@ -25,7 +25,7 @@ import json
 import subprocess
 import threading
 import time
-from typing import List, Optional, TextIO
+from typing import List, Optional, Protocol
 
 from kernel import tubes
 
@@ -38,8 +38,27 @@ GROUPES = "groupes"
 SONDE = "sonde"
 DOSSIER = "dossier"
 REQUETE_SONDE = json.dumps({SONDE: True})
+# Pendant une cellule, sa sortie déjà écrite (coupée à la limite) : `{"apercu": texte}`, toutes les APERCU_TOUS_S
+# si elle a changé ; un noyau qui meurt (mémoire épuisée, signal) ne l'emporte plus avec lui (`Noyau.mort`).
+APERCU = "apercu"
+APERCU_TOUS_S = 0.25
+# Requête de l'amorce (`{"amorce": true}`) : les noms qu'elle définit ne comptent pas parmi ceux du modèle. Chaque
+# réponse de cellule dit les noms définis depuis (`variables`, `imports` : NOMS_MAX au plus chacun, puis « +N »), que
+# le pilote cite quand le noyau meurt.
+AMORCE = "amorce"
+VARIABLES = "variables"
+IMPORTS = "imports"
+NOMS_MAX = 40
 
-_canal: Optional[TextIO] = None
+class Canal(Protocol):
+    """Le tube des réponses (`worker.Canal` : une ligne entière par écriture, partagée avec le fil de l'aperçu)."""
+
+    def write(self, texte: str, /) -> int: ...
+
+    def flush(self) -> None: ...
+
+
+_canal: Optional[Canal] = None
 _debut: Optional[float] = None
 _fin = 0.0
 _delai = 0.0  # délai demandé pour la cellule (s)
@@ -49,7 +68,7 @@ _depuis = 0.0  # début de l'attente la plus extérieure
 _suivis: List["subprocess.Popen[bytes]"] = []
 
 
-def ouvrir(canal: TextIO) -> None:
+def ouvrir(canal: Canal) -> None:
     """Le tube des réponses, où partent les prolongations."""
     global _canal
     _canal = canal

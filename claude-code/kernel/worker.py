@@ -7,8 +7,8 @@ des environnements du projet de même version s'ajoutent au démarrage (`kernel/
 s'efface de `sys.path` et de `sys.modules` (`cacher_le_plugin`).
 Les requêtes arrivent sur un tube dédié (une ligne JSON `{"code": …, "timeout_s": …}`, plus `faits` : les faits du
 fil principal que lit `delegate()`, `kernel/pack.py`), les
-réponses repartent sur un autre (`{"sortie": …, "ok": …, "fini": …, "groupes": …}`, précédées des
-prolongations de la cellule, `kernel/cellule.py`) ; entre deux cellules, la sonde du pilote (`cellule.REQUETE_SONDE`)
+réponses repartent sur un autre (`{"sortie": …, "ok": …, "fini": …, "groupes": …, "variables": …, "imports": …}`,
+précédées des prolongations de la cellule et des aperçus de sa sortie, `kernel/cellule.py`) ; entre deux cellules, la sonde du pilote (`cellule.REQUETE_SONDE`)
 reçoit `{"sonde": true, "dossier": …, "groupes": …}` sans qu'aucune cellule ne tourne. stdin est fermé,
 donc `input()` lève EOFError au lieu de lire le protocole, et les `print` du
 code vont dans une capture bornée, jamais dans le tube des réponses.
@@ -38,16 +38,18 @@ import linecache
 import os
 import signal
 import sys
+import threading
+import time
 import traceback
-from types import CodeType, TracebackType
-from typing import Any, Dict, List, Optional, TextIO, Tuple
+from types import CodeType, ModuleType, TracebackType
+from typing import Any, Dict, List, Optional, Set, TextIO, Tuple
 
 RACINE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, RACINE)
 
 from kernel import cellule, tubes  # noqa: E402
 from kernel.output import (  # noqa: E402
-    COMPLET_MAX, DANS_SORTIE, PLACE, PLACE_MAX, PLACE_OK, Capture, borne, resume_traceback,
+    COMPLET_MAX, DANS_SORTIE, PLACE, PLACE_MAX, PLACE_OK, Capture, borne, resume_traceback, tronque,
 )
 from kernel import pack  # noqa: E402
 from kernel.pack import PREFIXE_DANS_LE_NOYAU, prendre_lien  # noqa: E402
@@ -99,10 +101,90 @@ def sans_cadres_du_noyau(tb: Optional[TracebackType]) -> Optional[TracebackType]
     return tb
 
 
-def executer(code: str, numero: int, espace: Dict[str, Any], limite: int) -> Dict[str, Any]:
+class Canal:
+    """Tube des réponses, partagé par le fil de la cellule (réponse, prolongations) et celui de l'aperçu : chaque
+    écriture (une ligne entière) part seule, tout de suite."""
+
+    def __init__(self, flux: TextIO) -> None:
+        self.flux = flux
+        self.verrou = threading.Lock()
+
+    def write(self, texte: str) -> int:
+        with self.verrou:
+            return self.ecrire(texte)
+
+    def ecrire(self, texte: str) -> int:
+        """Sous `verrou`, déjà pris."""
+        n = self.flux.write(texte)
+        self.flux.flush()
+        return n
+
+    def flush(self) -> None:
+        return None
+
+
+class Apercu:
+    """Pendant une cellule, sa sortie déjà écrite remonte au pilote toutes les APERCU_TOUS_S si elle a changé, coupée
+    à `limite` : un noyau tué (mémoire épuisée, signal) ne l'emporte plus. Aucun aperçu ne part après la réponse."""
+
+    def __init__(self, canal: Canal, limite: int) -> None:
+        self.canal = canal
+        self.limite = limite
+        self.capture: Optional[Capture] = None
+        self.vue = 0
+        self.active = threading.Event()
+        threading.Thread(target=self.boucle, name="apercu-de-la-sortie", daemon=True).start()
+
+    def suivre(self, capture: Optional[Capture]) -> None:
+        """`capture` : la sortie de la cellule qui commence ; None : la cellule finit, avant sa réponse."""
+        with self.canal.verrou:
+            self.capture, self.vue = capture, 0
+            if capture is None:
+                self.active.clear()
+            else:
+                self.active.set()
+
+    def boucle(self) -> None:
+        while True:
+            self.active.wait()
+            time.sleep(cellule.APERCU_TOUS_S)
+            try:
+                self.envoyer()
+            except (OSError, ValueError):
+                return  # tube fermé : le pilote est parti, le worker s'arrête à sa prochaine lecture
+
+    def envoyer(self) -> None:
+        with self.canal.verrou:
+            capture = self.capture
+            if capture is None or capture.ecrits == self.vue:
+                return
+            self.vue = capture.ecrits
+            texte = tronque(capture.valeur(), self.limite)
+            self.canal.ecrire(json.dumps({cellule.APERCU: texte}, ensure_ascii=False) + "\n")
+
+
+def noms_definis(espace: Dict[str, Any], socle: Set[str]) -> Dict[str, List[str]]:
+    """Les noms que le modèle a définis (hors `socle`, ceux de l'amorce, et hors noms en `_`), dans leur ordre :
+    variables et fonctions d'un côté, modules importés de l'autre ; NOMS_MAX au plus chacun, puis « +N »."""
+    variables: List[str] = []
+    imports: List[str] = []
+    for nom, valeur in list(espace.items()):
+        if not nom.startswith("_") and nom not in socle:
+            (imports if isinstance(valeur, ModuleType) else variables).append(nom)
+
+    def bornes(noms: List[str]) -> List[str]:
+        reste = len(noms) - cellule.NOMS_MAX
+        return noms[:cellule.NOMS_MAX] + [f"+{reste}"] if reste > 0 else noms
+    return {cellule.VARIABLES: bornes(variables), cellule.IMPORTS: bornes(imports)}
+
+
+def executer(code: str, numero: int, espace: Dict[str, Any], limite: int,
+             apercu: Optional[Apercu] = None) -> Dict[str, Any]:
     nom = CELLULE.format(numero)
     linecache.cache[nom] = (len(code), None, code.splitlines(True), nom)
     capture = Capture(COMPLET_MAX)
+    if apercu is not None:
+        apercu.suivre(capture)
     sys.stdout = sys.stderr = capture
     espace[FINI] = None
     espace.pop(PLACE, None)
@@ -129,6 +211,8 @@ def executer(code: str, numero: int, espace: Dict[str, Any], limite: int) -> Dic
             capture.write(resume_traceback("".join(pile)) + "\n")
     finally:
         sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+        if apercu is not None:
+            apercu.suivre(None)
     complete = capture.valeur()
     fini = espace.pop(FINI, None)
     usage = espace.pop(USAGE, None)
@@ -172,8 +256,10 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
     # Serveurs MCP de l'hôte (`OC_KERNEL_MCP`, `kernel/serveurs_mcp.py`) : lancés à leur première utilisation.
     espace.update(mcp=Espace(os.environ, espace), McpError=McpError)
     requetes = os.fdopen(fd_requetes, "r", encoding="utf-8")
-    reponses = os.fdopen(fd_reponses, "w", encoding="utf-8", newline="\n")
+    reponses = Canal(os.fdopen(fd_reponses, "w", encoding="utf-8", newline="\n"))
     cellule.ouvrir(reponses)
+    apercu = Apercu(reponses, limite)
+    socle = set(espace)
     numero = 0
     while True:
         try:
@@ -191,22 +277,24 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
             cellule.commencer(float(requete["timeout_s"]))
             faits = requete.get("faits")
             pack.faits_du_fil = faits if isinstance(faits, dict) else None
-            reponse = executer(str(requete["code"]), numero, espace, limite)
+            reponse = executer(str(requete["code"]), numero, espace, limite, apercu)
+            if requete.get(cellule.AMORCE) is True:
+                socle |= set(espace)
         except KeyboardInterrupt:
             reponse = {"sortie": "KeyboardInterrupt\n", "ok": False}
         finally:
             cellule.finir()
+        reponse.update(noms_definis(espace, socle))
         repondre(reponses, reponse)
 
 
-def repondre(reponses: TextIO, reponse: Dict[str, Any]) -> None:
+def repondre(reponses: Canal, reponse: Dict[str, Any]) -> None:
     """Écrit `reponse` avec les travaux de fond encore vivants. Cellule finie : une interruption encore renvoyée par
     le pilote ne coupe pas la réponse en cours d'écriture."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         reponse[cellule.GROUPES] = cellule.groupes()
         reponses.write(json.dumps(reponse, ensure_ascii=False) + "\n")
-        reponses.flush()
     finally:
         signal.signal(signal.SIGINT, signal.default_int_handler)
 

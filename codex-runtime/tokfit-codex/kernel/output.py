@@ -230,9 +230,12 @@ class Capture:
         self.taille_debut = 0
         self.fin = ""
         self.retires = 0
+        # Écritures reçues : l'aperçu (`worker.Apercu`) ne renvoie la sortie que si elle a changé.
+        self.ecrits = 0
 
     def write(self, texte: str) -> int:
         n = len(texte)
+        self.ecrits += 1
         place = self.moitie - self.taille_debut
         if place > 0:
             self.debut.append(texte[:place])
