@@ -281,7 +281,9 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
             marque = cellule.marque()
             faits = requete.get("faits")
             pack.faits_du_fil = faits if isinstance(faits, dict) else None
-            reponse = executer(str(requete["code"]), numero, espace, limite, apercu)
+            # Aperçus seulement pour un pilote qui annonce sa cellule (0.7.64 et après) : un serveur plus ancien resté
+            # en mémoire, qui relance ce worker après une mise à jour en place, prenait l'aperçu pour la réponse.
+            reponse = executer(str(requete["code"]), numero, espace, limite, apercu if marque else None)
             if requete.get(cellule.AMORCE) is True:
                 socle |= set(espace)
         except KeyboardInterrupt:

@@ -14,7 +14,7 @@
     "tokfit-codex/kernel/server.py": "0b2b9439d9727ac68fee2b40ff6edfc26680bc88025b2ee8b79b439303714ea4",
     "tokfit-codex/kernel/serveurs_mcp.py": "57ef87861ab0c67315927e355a381135bc75caaa6f74ff62a014021a3e457083",
     "tokfit-codex/kernel/tubes.py": "014824115c37e53965caccb159cfca086f13d78c98ddad4c63a97ae6a55561ed",
-    "tokfit-codex/kernel/worker.py": "5016ab30f9d1187e047fa15f3543f52f7bd6710a909c521f8fdb95ed30225c38",
+    "tokfit-codex/kernel/worker.py": "b8f6a1a57a0aa00ba3f029ef75a50bcb17154d56cfb1dc37795dbb9fa450e2ce",
     "tokfit-codex/register_mcp.py": "93fdae7ac2d79b5992327ef04ae0573698862ce494177a25822e33fbb4ee8a52",
     "tokfit-codex/runtime/__init__.py": "d11f0914055826ac8ccbd4dacac925a16ffb64d0ad4e00586fac21ea296783cc",
     "tokfit-codex/runtime/antigravity_tools.py": "b71aeb93730a1c3f65023433651e4827df935dd8a10967149760ce00bdea1bf0",
@@ -25,5 +25,5 @@
     "tokfit-codex/runtime/process.py": "95754ed72c286d4304dd2d1ff2c8c736c1f37e8f614d036ff3b36fe7d4fe1d49",
     "tokfit-codex/runtime/relay.py": "fd78f484902843e39ec6ea663468fd9ab9f0164da8d1f4785a70417c08956925"
   },
-  "version": "0.7.64"
+  "version": "0.7.65"
 }
