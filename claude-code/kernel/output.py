@@ -23,11 +23,14 @@ PLACE = "__room__"
 PLACE_OK = "__room_ok__"
 PLACE_MAX = 32_000
 PLACE_TEXTES = 64
-# Ligne plus longue que LIGNE_MAX dans une sortie à couper : son début et sa fin seulement, la ligne entière dans `_output`.
+# Sortie à couper : ses plus longues lignes ramenées d'abord à une longueur commune, la plus grande qui la fait tenir
+# (retour du 24/12/2026 : des consignes en lignes de 500 à 900 caractères, à peine au-delà de la limite, perdaient chacune
+# leur milieu), jamais sous LIGNE_MAX ; une ligne raccourcie garde son début et sa fin (LIGNE_DEBUT pour LIGNE_FIN), la
+# ligne entière dans `_output`.
 RELIRE = "read(text=_output, start={debut}, end={fin})"
 LIGNE_MAX = 300
-LIGNE_DEBUT = 200
-LIGNE_FIN = 40
+LIGNE_DEBUT = 5
+LIGNE_FIN = 1
 
 
 def passages_demandes(textes: object, sortie: str) -> List[Tuple[int, int]]:
@@ -45,17 +48,37 @@ def passages_demandes(textes: object, sortie: str) -> List[Tuple[int, int]]:
     return sorted(passages)
 
 
-def raccourcit_lignes(texte: str, premiere_ligne: int = 1, indice: str = "") -> str:
-    """Chaque ligne de plus de LIGNE_MAX caractères réduite à son début et sa fin ; avec `indice`, la marque donne la
+def marque_de_ligne(retires: int, numero: int, indice: str) -> str:
+    ou = f": {RELIRE.format(debut=numero, fin=numero)}" if indice else ""
+    return f" [… {retires} characters of this line removed{ou} …] "
+
+
+def raccourcit_ligne(ligne: str, numero: int, indice: str, maximum: int) -> str:
+    """`ligne` ramenée à `maximum` caractères au plus, marque comprise : son début et sa fin (LIGNE_DEBUT pour
+    LIGNE_FIN)."""
+    garde = max(maximum - len(marque_de_ligne(len(ligne), numero, indice)), 2)
+    fin = garde * LIGNE_FIN // (LIGNE_DEBUT + LIGNE_FIN)
+    debut = garde - fin
+    return ligne[:debut] + marque_de_ligne(len(ligne) - garde, numero, indice) + ligne[len(ligne) - fin:]
+
+
+def raccourcit_lignes(texte: str, premiere_ligne: int = 1, indice: str = "", maximum: int = LIGNE_MAX) -> str:
+    """Chaque ligne de plus de `maximum` caractères réduite à son début et sa fin ; avec `indice`, la marque donne la
     ligne entière (RELIRE, `premiere_ligne` étant le numéro de la première ligne de `texte`)."""
     lignes = texte.split("\n")
     for rang, ligne in enumerate(lignes):
-        if len(ligne) > LIGNE_MAX:
-            numero = premiere_ligne + rang
-            ou = f": {RELIRE.format(debut=numero, fin=numero)}" if indice else ""
-            lignes[rang] = (f"{ligne[:LIGNE_DEBUT]} [… {len(ligne) - LIGNE_DEBUT - LIGNE_FIN} characters of this line "
-                            f"removed{ou} …] {ligne[-LIGNE_FIN:]}")
+        if len(ligne) > maximum:
+            lignes[rang] = raccourcit_ligne(ligne, premiere_ligne + rang, indice, maximum)
     return "\n".join(lignes)
+
+
+def longueur_commune(textes: List[str], place: int) -> int:
+    """Longueur de ligne la plus grande, LIGNE_MAX au moins, à laquelle ramener les plus longues lignes de `textes`
+    pour qu'ils tiennent ensemble dans `place` caractères."""
+    longueurs = [len(ligne) for texte in textes for ligne in texte.split("\n")]
+    sauts = len(longueurs) - len(textes)
+    coupees = [part for part, longueur in zip(parts(max(place - sauts, 0), longueurs), longueurs) if part < longueur]
+    return max(LIGNE_MAX, min(coupees, default=LIGNE_MAX))
 
 
 def parts(budget: int, tailles: List[int]) -> List[int]:
@@ -83,11 +106,13 @@ def borne(sortie: str, limite: int, textes: object, indice: str = "") -> Tuple[s
     position = 0
     for debut, fin in passages + [(len(sortie), len(sortie))]:
         if debut > position:
-            premiere = ligne_de(sortie, position)
-            morceaux.append((raccourcit_lignes(sortie[position:debut], premiere, indice), False, premiere))
+            morceaux.append((sortie[position:debut], False, ligne_de(sortie, position)))
         if fin > debut:
             morceaux.append((sortie[debut:fin], True, ligne_de(sortie, debut)))
         position = fin
+    maximum = longueur_commune([texte for texte, demande, _ in morceaux if not demande], limite)
+    morceaux = [(texte if demande else raccourcit_lignes(texte, premiere, indice, maximum), demande, premiere)
+                for texte, demande, premiere in morceaux]
     libres = [rang for rang, (_, demande, _) in enumerate(morceaux) if not demande]
     for rang, budget in zip(libres, parts(limite, [len(morceaux[rang][0]) for rang in libres])):
         texte, _, premiere = morceaux[rang]
