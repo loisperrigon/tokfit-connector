@@ -23,7 +23,7 @@ parent (SIG_IGN sous `nohup` ou un shell non interactif en arrière-plan), et
 un délai dépassé finirait en arrêt forcé, l'état perdu.
 
 La sortie rendue est coupée à `<limite>`, plus les textes des outils de lecture qu'elle affiche (`__room__`,
-`kernel/output.py`) ; la sortie entière de la dernière
+`kernel/output.py`, place annoncée par `__room_ok__`) ; la sortie entière de la dernière
 cellule coupée reste dans `_output` (une cellule entière ne la remplace pas : `read(text=_output, start=…)` la
 lit page après page), à relire sans relancer. `fini()` (défini par
 l'amorce) écrit son résumé dans `__fini__` : il ne remonte que si la cellule
@@ -47,7 +47,7 @@ sys.path.insert(0, RACINE)
 
 from kernel import cellule, tubes  # noqa: E402
 from kernel.output import (  # noqa: E402
-    COMPLET_MAX, DANS_SORTIE, PLACE, PLACE_OK, Capture, borne, resume_traceback,
+    COMPLET_MAX, DANS_SORTIE, PLACE, PLACE_MAX, PLACE_OK, Capture, borne, resume_traceback,
 )
 from kernel import pack  # noqa: E402
 from kernel.pack import PREFIXE_DANS_LE_NOYAU, prendre_lien  # noqa: E402
@@ -167,7 +167,8 @@ def images_valides(images: object) -> List[Dict[str, str]]:
 
 
 def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
-    espace: Dict[str, Any] = {"__name__": "__main__", "__builtins__": __builtins__, IMAGES_OK: True, PLACE_OK: True}
+    espace: Dict[str, Any] = {"__name__": "__main__", "__builtins__": __builtins__, IMAGES_OK: True,
+                              PLACE_OK: PLACE_MAX}
     # Serveurs MCP de l'hôte (`OC_KERNEL_MCP`, `kernel/serveurs_mcp.py`) : lancés à leur première utilisation.
     espace.update(mcp=Espace(os.environ, espace), McpError=McpError)
     requetes = os.fdopen(fd_requetes, "r", encoding="utf-8")

@@ -18,10 +18,17 @@ COMPLET_MAX = 1_000_000
 TRACEBACK_LIGNES = 15
 DANS_SORTIE = ", full text in _output"
 # Textes rendus par les outils de lecture pendant la cellule (liste posée par l'amorce dans l'espace du noyau) ; ceux
-# qui s'affichent s'ajoutent à la limite de la cellule, jusqu'à PLACE_MAX caractères. `__room_ok__` l'annonce.
+# qui s'affichent s'ajoutent à la limite de la cellule, jusqu'à PLACE_MAX caractères. `__room_ok__` l'annonce et vaut
+# PLACE_MAX (True avant la 0.7.62, place de 32 000) : `read(..., full=True)` de l'amorce lit une page de cette taille.
+# Retour d'un client du 24/12/2026 : des récits de 40 000 à 60 000 caractères à lire en entier, affichés par print en
+# tranches de 9 000, perdaient chacune plus de la moitié ; un appel de plus par tranche pour relire le milieu.
+# Sous MAX_MCP_OUTPUT_TOKENS de Claude Code (25 000 jetons), sortie incidente comprise.
 PLACE = "__room__"
 PLACE_OK = "__room_ok__"
-PLACE_MAX = 32_000
+PLACE_MAX = 60_000
+# Ajouté à la marque d'une coupe qui garde le texte entier ailleurs : un texte affiché pour être lu (récit, document)
+# se lit entier par l'outil de lecture, pas par print.
+ENTIER = "; a text to read whole: read(text=…, full=True)"
 PLACE_TEXTES = 64
 # Sortie à couper : ses plus longues lignes ramenées d'abord à une longueur commune, la plus grande qui la fait tenir
 # (retour du 24/12/2026 : des consignes en lignes de 500 à 900 caractères, à peine au-delà de la limite, perdaient chacune
@@ -96,10 +103,7 @@ def borne(sortie: str, limite: int, textes: object, indice: str = "") -> Tuple[s
     """Sortie d'une cellule ramenée à `limite` caractères plus la marge des textes demandés (rendus par les outils de
     lecture, `__room__`) qu'elle affiche : ceux-là restent entiers (PLACE_MAX au plus), seule la sortie incidente est
     coupée, ses lignes trop longues raccourcies d'abord. Rend la sortie et sa marge."""
-    passages = passages_demandes(textes, sortie)
-    marge = sum(fin - debut for debut, fin in passages)
-    if marge > PLACE_MAX:
-        passages, marge = [], PLACE_MAX
+    passages, marge, place_libre = dans_la_place(passages_demandes(textes, sortie))
     if len(sortie) <= limite + marge:
         return sortie, marge
     morceaux: List[Tuple[str, bool, int]] = []  # texte, demandé, numéro de sa première ligne
@@ -114,11 +118,24 @@ def borne(sortie: str, limite: int, textes: object, indice: str = "") -> Tuple[s
     morceaux = [(texte if demande else raccourcit_lignes(texte, premiere, indice, maximum), demande, premiere)
                 for texte, demande, premiere in morceaux]
     libres = [rang for rang, (_, demande, _) in enumerate(morceaux) if not demande]
-    for rang, budget in zip(libres, parts(limite, [len(morceaux[rang][0]) for rang in libres])):
+    for rang, budget in zip(libres, parts(limite + place_libre, [len(morceaux[rang][0]) for rang in libres])):
         texte, _, premiere = morceaux[rang]
         morceaux[rang] = (tronque(texte, budget, indice, premiere), False, premiere)
     resultat = "".join(texte for texte, _, _ in morceaux)
     return resultat, max(marge, len(resultat) - limite)
+
+
+def dans_la_place(passages: List[Tuple[int, int]]) -> Tuple[List[Tuple[int, int]], int, int]:
+    """Les passages demandés gardés entiers, dans l'ordre, tant qu'ils tiennent ensemble dans PLACE_MAX ; leur
+    taille ; et la place restée libre quand un passage n'y tenait pas (il est coupé comme la sortie incidente, avec
+    elle) : un texte lu de trop ne fait pas tout retomber à la limite de la cellule."""
+    gardes: List[Tuple[int, int]] = []
+    taille = 0
+    for debut, fin in passages:
+        if taille + fin - debut <= PLACE_MAX:
+            gardes.append((debut, fin))
+            taille += fin - debut
+    return gardes, taille, PLACE_MAX - taille if len(gardes) < len(passages) else 0
 
 
 def marge_valide(marge: object) -> int:
@@ -132,7 +149,7 @@ def marqueur(retires: int, indice: str = "", lignes: Optional[Tuple[int, int]] =
     if indice and lignes is not None:
         premiere, derniere = lignes
         return (f"\n[… {retires} characters removed{indice}: lines {premiere}-{derniere}, "
-                f"{RELIRE.format(debut=premiere, fin=derniere)} …]\n")
+                f"{RELIRE.format(debut=premiere, fin=derniere)}{ENTIER} …]\n")
     return f"\n[… {retires} characters removed{indice} …]\n"
 
 
