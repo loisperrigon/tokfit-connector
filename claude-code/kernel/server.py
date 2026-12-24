@@ -114,6 +114,10 @@ ANNEXE = ("[an earlier call to agir is still running ({} s so far, its timeout: 
           "own, as a message, when it ends, even after your turn ends, so don't call agir to wait for it. Your code ran "
           "meanwhile in a side kernel (same helpers, not your variables). Once nothing else is left, end your turn, "
           "saying what you are waiting for: that output wakes you up]\n")
+# Erreur du serveur pendant un appel (exception dans son fil) : rendue tout de suite, la trace dans le journal. Sans
+# elle, le client n'avait aucune réponse et abandonnait au bout de 1800 s (constat du 24/12/2026).
+PANNE = ("[internal error in tokfit's kernel server ({}): this call's output is lost and its code may or may not "
+         "have run; call agir again]")
 ANNEXE_ENCORE = "[side kernel: the earlier call to agir is still running ({} s so far)]\n"
 ANNEXE_OCCUPEE = ("[an earlier call to agir and a side call are both still running: your code was not run; their output "
                   "comes back to you on its own, as a message, when they end]")
@@ -668,18 +672,23 @@ class Serveur:
         return arretes
 
     def appel_suivi(self, ident: Any, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """`appel`, que le client peut annuler (`annuler`) : sans réponse s'il l'a fait."""
-        if not identifiant(ident):
-            return self.appel(ident, params)
-        with self.verrou:
-            self.demandes[ident] = None
+        """`appel`, que le client peut annuler (`annuler`) : sans réponse s'il l'a fait. Une erreur du serveur est
+        rendue au client (`PANNE`), jamais laissée sans réponse."""
+        suivi, annule = identifiant(ident), False
+        if suivi:
+            with self.verrou:
+                self.demandes[ident] = None
         try:
             reponse = self.appel(ident, params)
+        except Exception as erreur:
+            log.exception("appel de %s en échec", params.get("name"))
+            reponse = self.texte(ident, PANNE.format(f"{type(erreur).__name__}: {erreur}"), erreur=True)
         finally:
-            with self.verrou:
-                self.demandes.pop(ident, None)
-                annule = ident in self.annules
-                self.annules.discard(ident)
+            if suivi:
+                with self.verrou:
+                    self.demandes.pop(ident, None)
+                    annule = ident in self.annules
+                    self.annules.discard(ident)
         return None if annule else reponse
 
     def annuler(self, ident: object) -> None:
@@ -767,8 +776,8 @@ class Serveur:
                     poste.depuis = arrivee
                     prefixe = libere
                     if not poste.demarre:
-                        poste.demarre = True
                         prefixe += poste.noyau.demarrer()
+                        poste.demarre = True
                     attente = fond.borne_s - (time.monotonic() - arrivee) if fond is not None and fond.rendre else None
                     execution = poste.noyau.executer(code, delai, faits_de(arguments), attente)
                     if prefixe:

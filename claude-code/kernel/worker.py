@@ -8,7 +8,8 @@ s'efface de `sys.path` et de `sys.modules` (`cacher_le_plugin`).
 Les requêtes arrivent sur un tube dédié (une ligne JSON `{"code": …, "timeout_s": …}`, plus `faits` : les faits du
 fil principal que lit `delegate()`, `kernel/pack.py`), les
 réponses repartent sur un autre (`{"sortie": …, "ok": …, "fini": …, "groupes": …, "variables": …, "imports": …}`,
-précédées des prolongations de la cellule et des aperçus de sa sortie, `kernel/cellule.py`) ; entre deux cellules, la sonde du pilote (`cellule.REQUETE_SONDE`)
+précédées des prolongations de la cellule et des aperçus de sa sortie, `kernel/cellule.py`) ; le numéro de cellule de
+la requête (`cellule`) revient dans chacune ; entre deux cellules, la sonde du pilote (`cellule.REQUETE_SONDE`)
 reçoit `{"sonde": true, "dossier": …, "groupes": …}` sans qu'aucune cellule ne tourne. stdin est fermé,
 donc `input()` lève EOFError au lieu de lire le protocole, et les `print` du
 code vont dans une capture bornée, jamais dans le tube des réponses.
@@ -160,7 +161,7 @@ class Apercu:
                 return
             self.vue = capture.ecrits
             texte = tronque(capture.valeur(), self.limite)
-            self.canal.ecrire(json.dumps({cellule.APERCU: texte}, ensure_ascii=False) + "\n")
+            self.canal.ecrire(json.dumps({cellule.APERCU: texte, **cellule.marque()}, ensure_ascii=False) + "\n")
 
 
 def noms_definis(espace: Dict[str, Any], socle: Set[str]) -> Dict[str, List[str]]:
@@ -272,9 +273,12 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
             repondre(reponses, {cellule.SONDE: True, cellule.DOSSIER: dossier_courant()})
             continue
         numero += 1
+        marque: Dict[str, int] = {}
         try:
             requete = json.loads(ligne)
-            cellule.commencer(float(requete["timeout_s"]))
+            demande = requete.get(cellule.CELLULE)
+            cellule.commencer(float(requete["timeout_s"]), demande if type(demande) is int else None)
+            marque = cellule.marque()
             faits = requete.get("faits")
             pack.faits_du_fil = faits if isinstance(faits, dict) else None
             reponse = executer(str(requete["code"]), numero, espace, limite, apercu)
@@ -284,7 +288,7 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
             reponse = {"sortie": "KeyboardInterrupt\n", "ok": False}
         finally:
             cellule.finir()
-        reponse.update(noms_definis(espace, socle))
+        reponse.update(noms_definis(espace, socle), **marque)
         repondre(reponses, reponse)
 
 

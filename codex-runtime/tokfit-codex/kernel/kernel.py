@@ -52,13 +52,21 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from kernel import tubes
 from kernel.cellule import (
-    AMORCE, APERCU, DOSSIER, GROUPES, IMPORTS, PROLONGE, PROLONGEE_MAX, REQUETE_SONDE, SONDE, VARIABLES,
+    AMORCE, APERCU, CELLULE, DOSSIER, GROUPES, IMPORTS, PROLONGE, PROLONGEE_MAX, REQUETE_SONDE, SONDE, VARIABLES,
 )
 from kernel.output import MAX_SORTIE, marge_valide, tronque
 from kernel.pack import Lien, environnement_du_noyau
 from kernel.projet import suivi_par_git
 
-WORKER = Path(__file__).with_name("worker.py")
+# Code du worker figé au démarrage du serveur (constat du 24/12/2026 : serveur ouvert à 06:47, plugin mis à jour en
+# place à 10:05, noyau relancé à 14:37 sur le nouveau `worker.py`, dont l'ancien pilote prenait les aperçus pour la
+# réponse ; deux appels sans réponse pendant 1800 s, puis chaque sortie rendue deux appels plus tard) : les fichiers
+# que le worker importe, lus à l'import de ce module (en même temps que le code du serveur), sont réécrits dans le
+# dossier du noyau à chaque démarrage, et le worker part de là. Une mise à jour du plugin, ou le retrait de son ancien
+# dossier, ne vaut qu'à la session suivante.
+FICHIERS_DU_WORKER = ("kernel/*.py", "hooks/completion.py")
+WORKER = "kernel/worker.py"  # dans `code_du_worker`
+CODE = "code"  # sous-dossier du dossier du noyau qui reçoit le code du worker
 TIMEOUT_MAX = 600  # délai le plus long d'une cellule (`timeout_s` de l'outil)
 GRACE_S = 5.0
 INTERRUPTION_TOUS_S = 0.5
@@ -270,6 +278,24 @@ def noms_valides(noms: object) -> List[str]:
     return [nom for nom in noms if isinstance(nom, str)] if isinstance(noms, list) else []
 
 
+def code_du_worker(racine: Path) -> Dict[str, bytes]:
+    """Les fichiers du plugin de racine `racine` dont le worker a besoin : chemin relatif (`/`) → contenu."""
+    return {chemin.relative_to(racine).as_posix(): chemin.read_bytes()
+            for motif in FICHIERS_DU_WORKER for chemin in sorted(racine.glob(motif))}
+
+
+CODE_DU_WORKER = code_du_worker(Path(__file__).resolve().parent.parent)
+
+
+def ecrire_code(dossier: Path, code: Dict[str, bytes]) -> Path:
+    """Écrit `code` (`code_du_worker`) sous `dossier` et rend le chemin du worker."""
+    for relatif, contenu in code.items():
+        chemin = dossier.joinpath(*relatif.split("/"))
+        chemin.parent.mkdir(parents=True, exist_ok=True)
+        chemin.write_bytes(contenu)
+    return dossier.joinpath(*WORKER.split("/"))
+
+
 def creer_shims(dossier: Path, secours: str = sys.executable) -> Path:
     """Écrit les shims (`python`, `python3`) dans `dossier` et le rend ; `secours` : le Python de tokfit."""
     dossier.mkdir(parents=True, exist_ok=True)
@@ -343,9 +369,9 @@ def candidat_du_projet(dossier: str, env: Dict[str, str]) -> Optional[str]:
     return None
 
 
-def python_du_projet(dossier: str, env: Dict[str, str]) -> Optional[str]:
-    """Le Python du projet s'il peut porter le noyau (3.9 ou plus, sonde réussie), None sinon : le noyau prend
-    alors l'interpréteur du serveur. `TOKFIT_PYTHON` (interpréteur imposé par l'utilisateur) vaut aussi
+def python_du_projet(dossier: str, env: Dict[str, str], depuis: Path) -> Optional[str]:
+    """Le Python du projet s'il peut porter le noyau (3.9 ou plus, sonde réussie, lancée depuis `depuis`, le dossier du
+    worker), None sinon : le noyau prend alors l'interpréteur du serveur. `TOKFIT_PYTHON` (interpréteur imposé par l'utilisateur) vaut aussi
     pour le noyau."""
     if env.get("TOKFIT_PYTHON"):
         return None
@@ -353,7 +379,7 @@ def python_du_projet(dossier: str, env: Dict[str, str]) -> Optional[str]:
     if chemin is None:
         return None
     try:
-        sonde = subprocess.run([chemin, "-B", *tubes.OPTIONS_PYTHON, "-c", SONDE_NOYAU], cwd=WORKER.parent, env=env,
+        sonde = subprocess.run([chemin, "-B", *tubes.OPTIONS_PYTHON, "-c", SONDE_NOYAU], cwd=depuis, env=env,
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=SONDE_NOYAU_S)
     except (OSError, subprocess.TimeoutExpired) as erreur:
         log.warning("Python du projet %s écarté (%s)", chemin, type(erreur).__name__)
@@ -424,8 +450,12 @@ class NoyauMort(Exception):
 
 class Noyau:
     def __init__(self, amorce: str = "", max_sortie: int = MAX_SORTIE, cwd: Optional[str] = None,
-                 lien: Optional[Lien] = None) -> None:
+                 lien: Optional[Lien] = None, code: Optional[Dict[str, bytes]] = None) -> None:
         self.amorce = amorce
+        # Code que lance chaque démarrage (`CODE_DU_WORKER` : celui que le serveur a lu en même temps que le sien).
+        self.code = CODE_DU_WORKER if code is None else code
+        # Numéro de la dernière cellule envoyée (`cellule.CELLULE`) : seul ce qui en vient est lu.
+        self.numero = 0
         self.lien = lien
         self.max_sortie = max_sortie
         self.cwd = cwd
@@ -473,15 +503,16 @@ class Noyau:
         if self.shims is None:
             self.shims = dossier_de_shims()
         env = environnement(creer_shims(Path(self.shims.name)), lien=self.lien)
+        worker = ecrire_code(Path(self.shims.name) / CODE, self.code)
         if self.python is None:
-            self.python = python_du_projet(self.cwd or os.getcwd(), env) or sys.executable
+            self.python = python_du_projet(self.cwd or os.getcwd(), env, worker.parent) or sys.executable
             log.info("noyau sur %s", self.python)
         arguments, options = tubes.pour_enfant(enfant)
 
         def lancer(python: str) -> "subprocess.Popen[bytes]":
             isolement = ["-I"] if python == sys.executable else []
             return subprocess.Popen(
-                [python, *isolement, "-B", *tubes.OPTIONS_PYTHON, str(WORKER), arguments[0], arguments[1],
+                [python, *isolement, "-B", *tubes.OPTIONS_PYTHON, str(worker), arguments[0], arguments[1],
                  str(self.max_sortie), *arguments[2:]],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 cwd=self.cwd, env=env, **options,
@@ -729,8 +760,9 @@ class Noyau:
         return None if self.processus is None else memoire_residente_mo(self.processus.pid)
 
     def envoyer(self, code: str, timeout_s: int, faits: Optional[Dict[str, Any]] = None, amorce: bool = False) -> None:
-        requete: Dict[str, Any] = {"code": code, "timeout_s": timeout_s, **({"faits": faits} if faits is not None else {}),
-                                   **({AMORCE: True} if amorce else {})}
+        self.numero += 1
+        requete: Dict[str, Any] = {"code": code, "timeout_s": timeout_s, CELLULE: self.numero,
+                                   **({"faits": faits} if faits is not None else {}), **({AMORCE: True} if amorce else {})}
         self.ecrire(json.dumps(requete, ensure_ascii=False))
 
     def ecrire(self, ligne: str) -> None:
@@ -755,9 +787,14 @@ class Noyau:
             reponse = self.ligne(fin)
             if reponse is not None and SONDE in reponse:
                 continue  # réponse d'une sonde arrivée après son délai (`sonder`) : rien de la cellule
+            if reponse is not None and not self.de_la_cellule(reponse):
+                continue
             if reponse is not None and APERCU in reponse:
                 apercu = reponse[APERCU]
                 self.apercu = apercu if isinstance(apercu, str) else self.apercu
+                continue
+            if reponse is not None and PROLONGE not in reponse and not ("sortie" in reponse and "ok" in reponse):
+                log.warning("message du noyau inconnu écarté (clés : %s)", ", ".join(sorted(reponse)))
                 continue
             if reponse is None or PROLONGE not in reponse:
                 break
@@ -774,6 +811,16 @@ class Noyau:
             if VARIABLES in reponse:
                 self.variables, self.imports = noms_valides(reponse[VARIABLES]), noms_valides(reponse.get(IMPORTS))
         return reponse
+
+    def de_la_cellule(self, message: dict[str, object]) -> bool:
+        """Vrai si `message` vient de la dernière cellule envoyée (ou ne dit pas la sienne) ; la réponse d'une autre,
+        celle d'un appel perdu (son fil arrêté sans la lire), est écartée et journalisée."""
+        numero = message.get(CELLULE)
+        if numero is None or numero == self.numero:
+            return True
+        if "sortie" in message:
+            log.warning("réponse de la cellule %s écartée : la cellule attendue est la %s", numero, self.numero)
+        return False
 
     def ligne(self, fin: float) -> Optional[dict[str, object]]:
         """Le message suivant du noyau, None si `fin` (horloge monotone) passe ; NoyauMort si le tube se ferme."""

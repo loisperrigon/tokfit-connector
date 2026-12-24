@@ -25,7 +25,7 @@ import json
 import subprocess
 import threading
 import time
-from typing import List, Optional, Protocol
+from typing import Dict, List, Optional, Protocol
 
 from kernel import tubes
 
@@ -49,6 +49,10 @@ AMORCE = "amorce"
 VARIABLES = "variables"
 IMPORTS = "imports"
 NOMS_MAX = 40
+# Numéro de la cellule, posé par le pilote dans chaque requête (`{"cellule": n}`) et rendu par le worker dans tout ce
+# qui en vient (prolongations, aperçus, réponse) : le pilote écarte ce qui ne vient pas de la cellule qu'il attend
+# (constat du 24/12/2026 : la réponse d'un appel perdu servait de réponse à l'appel suivant).
+CELLULE = "cellule"
 
 class Canal(Protocol):
     """Le tube des réponses (`worker.Canal` : une ligne entière par écriture, partagée avec le fil de l'aperçu)."""
@@ -66,6 +70,7 @@ _excuse = 0.0  # temps déjà passé à attendre dans ses outils (s)
 _attentes = 0  # attentes en cours (imbriquées)
 _depuis = 0.0  # début de l'attente la plus extérieure
 _suivis: List["subprocess.Popen[bytes]"] = []
+_numero: Optional[int] = None  # numéro de la cellule en cours (`CELLULE`), None s'il n'est pas donné
 
 
 def ouvrir(canal: Canal) -> None:
@@ -74,11 +79,17 @@ def ouvrir(canal: Canal) -> None:
     _canal = canal
 
 
-def commencer(timeout_s: float) -> None:
-    global _debut, _fin, _delai, _excuse, _attentes
+def commencer(timeout_s: float, numero: Optional[int] = None) -> None:
+    global _debut, _fin, _delai, _excuse, _attentes, _numero
+    _numero = numero
     _debut = time.monotonic()
     _fin = _debut + timeout_s
     _delai, _excuse, _attentes = float(timeout_s), 0.0, 0
+
+
+def marque() -> Dict[str, int]:
+    """Le numéro de la cellule en cours à joindre à ce qui en part (`CELLULE`), vide s'il n'est pas donné."""
+    return {} if _numero is None else {CELLULE: _numero}
 
 
 def finir() -> None:
@@ -95,7 +106,7 @@ def _annoncer(fin: float) -> None:
     global _fin
     assert _canal is not None and _debut is not None
     _fin = fin
-    _canal.write(json.dumps({PROLONGE: _fin - _debut}) + "\n")
+    _canal.write(json.dumps({PROLONGE: _fin - _debut, **marque()}) + "\n")
     _canal.flush()
 
 
