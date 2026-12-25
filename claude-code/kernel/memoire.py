@@ -10,7 +10,9 @@ au-delà de RENDRE_MO, il rend au système ce que l'allocateur garde (`malloc_tr
 lourds arrêtés plus tôt quand ils sont inactifs, `server.py`), abaissé quand la machine a peu de mémoire libre
 (`seuil_effectif`), il ramasse aussi les cycles, puis ajoute à la sortie une ligne (`ALERTE`) : sa taille, la mémoire
 libre et ses plus grosses variables (taille estimée par échantillons, `taille_estimee`), à libérer par `del`.
-Sous Windows, la mémoire résidente ne se lit pas : rien n'est dit.
+Sous Windows, la mémoire résidente ne se lit pas : rien n'est dit. Sous Linux, le pilote met en plus le worker en
+tête des victimes du manque de mémoire (`prioriser_pour_oom`) : c'est lui qui meurt, le dit et repart
+(`kernel.Noyau.mort`), plutôt qu'un voisin.
 """
 from __future__ import annotations
 
@@ -32,6 +34,12 @@ RENDRE_MO = 128  # au-delà, l'allocateur rend au système la mémoire libérée
 PLANCHER_MO = 128  # seuil le plus bas, même sur une machine presque pleine
 PART_LIBRE = 4  # le seuil ne dépasse pas le quart de la mémoire que le noyau pourrait prendre (la sienne + la libre)
 SONDE_PS_S = 10.0
+# oom_score_adj du worker (de -1000 à 1000, `prioriser_pour_oom`) : PRIORITE_OOM au moins (tué avant les processus
+# ordinaires, à 0), et ECART_OOM au-dessus du pilote, qui le lui transmet sinon (le serveur d'Alfie pose déjà 800 à ses
+# agents, constaté le 25/12/2026 : le noyau n'était pas devant le CLI qui l'a lancé).
+PRIORITE_OOM = 500
+ECART_OOM = 100
+OOM_MAX = 1000
 # Estimation des plus grosses variables : ECHANTILLON éléments au plus par conteneur (le reste extrapolé),
 # PROFONDEUR_MAX niveaux, NOEUDS_MAX objets par variable, ESTIMATION_S secondes en tout.
 ECHANTILLON = 32
@@ -53,6 +61,24 @@ SEQUENCES = (list, tuple, set, frozenset, collections.deque)
 
 def taille_mo(mo: int) -> str:
     return f"{mo / 1024:.1f} GB" if mo >= 1024 else f"{mo} MB"
+
+
+def prioriser_pour_oom(pid: int, valeur: int = PRIORITE_OOM) -> bool:
+    """Linux : met le processus `pid` en tête des victimes du manque de mémoire, devant ce processus-ci
+    (`oom_score_adj` : `valeur` au moins, ECART_OOM au-dessus du sien, jamais abaissé) ; vrai si c'est fait ou s'il n'y
+    a rien à faire (autre système, déjà plus haut), faux si l'écriture échoue."""
+    propre = Path("/proc/self/oom_score_adj")
+    fichier = Path(f"/proc/{pid}/oom_score_adj")
+    if not propre.exists():
+        return True
+    try:
+        cible = min(OOM_MAX, max(valeur, int(propre.read_text().strip()) + ECART_OOM))
+        if int(fichier.read_text().strip()) >= cible:
+            return True
+        fichier.write_text(str(cible))
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def residente_mo(pid: int) -> Optional[int]:

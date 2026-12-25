@@ -55,7 +55,7 @@ from kernel.cellule import (
     AMORCE, APERCU, CELLULE, DOSSIER, GROUPES, IMPORTS, MEMOIRE, PROLONGE, PROLONGEE_MAX, REQUETE_SONDE, SONDE,
     VARIABLES,
 )
-from kernel.memoire import SEUIL_MO, disponible_mo, residente_mo, taille_mo
+from kernel.memoire import SEUIL_MO, disponible_mo, prioriser_pour_oom, residente_mo, taille_mo
 from kernel.output import MAX_SORTIE, marge_valide, tronque
 from kernel.pack import Lien, environnement_du_noyau
 from kernel.projet import suivi_par_git
@@ -478,6 +478,9 @@ class Noyau:
         finally:
             for fd in enfant:
                 os.close(fd)
+        # Manque de mémoire : le noyau, qui le dit au modèle et repart (`mort`), meurt avant un voisin.
+        if not prioriser_pour_oom(self.processus.pid):
+            log.warning("priorité du noyau face au manque de mémoire non posée")
         self.requetes, self.reponses, self.tampon = ecriture_parent, lire_en_fond(lecture_parent), b""
         self.en_cours = self.eprouve = self.rendue = False
         self.debut = None
