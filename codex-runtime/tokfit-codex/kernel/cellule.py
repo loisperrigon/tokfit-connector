@@ -53,6 +53,9 @@ NOMS_MAX = 40
 # qui en vient (prolongations, aperçus, réponse) : le pilote écarte ce qui ne vient pas de la cellule qu'il attend
 # (constat du 24/12/2026 : la réponse d'un appel perdu servait de réponse à l'appel suivant).
 CELLULE = "cellule"
+# Seuil d'alerte de la mémoire du noyau en Mo, posé par le pilote dans chaque requête (`{"memoire_mo": n}`) : au-delà,
+# la réponse finit par la ligne de `kernel/memoire.py` (taille du noyau, plus grosses variables).
+MEMOIRE = "memoire_mo"
 
 class Canal(Protocol):
     """Le tube des réponses (`worker.Canal` : une ligne entière par écriture, partagée avec le fil de l'aperçu)."""

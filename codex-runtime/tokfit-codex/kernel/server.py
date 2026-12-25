@@ -66,6 +66,7 @@ from kernel.antigravity_ready import OWNER, PLUGINS, Readiness  # noqa: E402
 from kernel.compte import compte, schema as schema_compte  # noqa: E402
 from kernel.cellule import PROLONGEE_MAX  # noqa: E402
 from kernel.kernel import TIMEOUT_MAX, Execution, Noyau  # noqa: E402
+from kernel.memoire import SEUIL_MO  # noqa: E402
 from kernel.output import MAX_SORTIE  # noqa: E402
 from kernel.serveurs_mcp import Resume  # noqa: E402
 from kernel.pack import (  # noqa: E402
@@ -165,7 +166,7 @@ LIBERE = "[this agent's kernel was stopped after inactivity while other agents w
 # les BALAYAGE_S au plus ; la sonde du noyau (ses travaux de fond, son dossier) attend SONDE_S au plus.
 INACTIF_S = 3600
 INACTIF_LOURD_S = 600
-LOURD_MO = 512
+LOURD_MO = SEUIL_MO  # aussi le seuil de la ligne d'alerte que le worker ajoute à la sortie (`kernel/memoire.py`)
 BALAYAGE_S = 60.0
 SONDE_S = 5.0
 ENDORMI = ("[kernel stopped after {} min without a call, to free memory{}: variables and imports lost, files on disk "
@@ -601,7 +602,8 @@ class Serveur:
                 libere = self.liberes.pop(agent, None)
                 ancien = libere.dossier if libere is not None else None
                 depart = ancien if ancien is not None and os.path.isdir(ancien) else dossier
-                poste = Poste(Noyau(self.amorce, self.max_sortie, depart or self.cwd, self.vers))
+                poste = Poste(Noyau(self.amorce, self.max_sortie, depart or self.cwd, self.vers,
+                                    seuil_memoire_mo=self.lourd_mo))
                 self.postes[agent] = poste
                 self.liberer_en_trop(agent)
             poste.appels += 1
@@ -723,7 +725,8 @@ class Serveur:
             tete = poste.en_annexe()
             if poste.annexe is None:
                 assert self.amorce is not None
-                poste.annexe = Noyau(self.amorce, self.max_sortie, poste.noyau.cwd, self.vers)
+                poste.annexe = Noyau(self.amorce, self.max_sortie, poste.noyau.cwd, self.vers,
+                                      seuil_memoire_mo=self.lourd_mo)
                 tete += poste.annexe.demarrer()
             if not self.commencer(ident, poste.annexe):
                 return None

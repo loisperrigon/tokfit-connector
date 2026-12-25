@@ -52,8 +52,10 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from kernel import tubes
 from kernel.cellule import (
-    AMORCE, APERCU, CELLULE, DOSSIER, GROUPES, IMPORTS, PROLONGE, PROLONGEE_MAX, REQUETE_SONDE, SONDE, VARIABLES,
+    AMORCE, APERCU, CELLULE, DOSSIER, GROUPES, IMPORTS, MEMOIRE, PROLONGE, PROLONGEE_MAX, REQUETE_SONDE, SONDE,
+    VARIABLES,
 )
+from kernel.memoire import SEUIL_MO, disponible_mo, residente_mo, taille_mo
 from kernel.output import MAX_SORTIE, marge_valide, tronque
 from kernel.pack import Lien, environnement_du_noyau
 from kernel.projet import suivi_par_git
@@ -170,24 +172,6 @@ class Sonde(NamedTuple):
     dossier: Optional[str]
 
 
-def memoire_residente_mo(pid: int) -> Optional[int]:
-    """Mémoire résidente du processus `pid`, en Mo : /proc sous Linux, `ps` ailleurs sous POSIX (macOS) ; None sous
-    Windows, ou si elle ne se lit pas (processus parti)."""
-    if tubes.WINDOWS:
-        return None
-    try:
-        if Path("/proc/self/status").exists():
-            for ligne in Path(f"/proc/{pid}/status").read_text(encoding="ascii", errors="replace").splitlines():
-                if ligne.startswith("VmRSS:"):
-                    return int(ligne.split()[1]) // 1024
-            return None
-        sortie = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], stdin=subprocess.DEVNULL, capture_output=True,
-                                text=True, timeout=SONDE_NOYAU_S).stdout.strip()
-    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
-        return None
-    return int(sortie) // 1024 if sortie.isdigit() else None
-
-
 def fin_du_processus(processus: "subprocess.Popen[bytes]", delai_s: float = FIN_DU_MORT_S) \
         -> Tuple[Optional[int], Optional[int]]:
     """Le processus mort (son tube fermé) attendu au plus `delai_s` : son code de retour (négatif : tué par ce signal)
@@ -211,45 +195,6 @@ def fin_du_processus(processus: "subprocess.Popen[bytes]", delai_s: float = FIN_
         return processus.wait(delai_s), None
     except subprocess.TimeoutExpired:
         return None, None
-
-
-def limite_du_cgroup_mo() -> Optional[int]:
-    """Linux : la plus basse limite `memory.max` du cgroup v2 de ce processus et de ses parents, en Mo ; None sans
-    limite ou hors cgroup v2."""
-    try:
-        chemin = next((ligne[3:] for ligne in Path("/proc/self/cgroup").read_text().splitlines()
-                       if ligne.startswith("0::")), None)
-    except OSError:
-        return None
-    if chemin is None:
-        return None
-    dossier = Path("/sys/fs/cgroup") / chemin.strip().lstrip("/")
-    limites = []
-    for niveau in (dossier, *dossier.parents):
-        try:
-            valeur = (niveau / "memory.max").read_text().strip()
-        except OSError:
-            valeur = ""
-        if valeur.isdigit():
-            limites.append(int(valeur) // 2 ** 20)
-        if niveau == Path("/sys/fs/cgroup"):
-            break
-    return min(limites) if limites else None
-
-
-def memoire_disponible_mo() -> Optional[int]:
-    """Mémoire que le noyau peut prendre, en Mo : la mémoire physique, ou la limite du cgroup si elle est plus basse ;
-    None si rien ne se lit (Windows)."""
-    try:
-        physique: Optional[int] = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2 ** 20
-    except (AttributeError, ValueError, OSError):
-        physique = None
-    tailles = [taille for taille in (physique, limite_du_cgroup_mo()) if taille]
-    return min(tailles) if tailles else None
-
-
-def taille_mo(mo: int) -> str:
-    return f"{mo / 1024:.1f} GB" if mo >= 1024 else f"{mo} MB"
 
 
 def cause_de_mort(code: Optional[int], pic_mo: Optional[int], disponible_mo: Optional[int]) -> str:
@@ -450,8 +395,11 @@ class NoyauMort(Exception):
 
 class Noyau:
     def __init__(self, amorce: str = "", max_sortie: int = MAX_SORTIE, cwd: Optional[str] = None,
-                 lien: Optional[Lien] = None, code: Optional[Dict[str, bytes]] = None) -> None:
+                 lien: Optional[Lien] = None, code: Optional[Dict[str, bytes]] = None,
+                 seuil_memoire_mo: int = SEUIL_MO) -> None:
         self.amorce = amorce
+        # Mémoire résidente au-delà de laquelle le worker le dit après une cellule (`cellule.MEMOIRE`, `kernel/memoire.py`).
+        self.seuil_memoire_mo = seuil_memoire_mo
         # Code que lance chaque démarrage (`CODE_DU_WORKER` : celui que le serveur a lu en même temps que le sien).
         self.code = CODE_DU_WORKER if code is None else code
         # Numéro de la dernière cellule envoyée (`cellule.CELLULE`) : seul ce qui en vient est lu.
@@ -652,7 +600,7 @@ class Noyau:
         de la cellule, cause, travaux de fond arrêtés, noms perdus) ; `lance` : son code a été envoyé."""
         assert self.processus is not None
         code, pic_mo = fin_du_processus(self.processus)
-        cause = cause_de_mort(code, pic_mo, memoire_disponible_mo() if pic_mo is not None else None)
+        cause = cause_de_mort(code, pic_mo, disponible_mo() if pic_mo is not None else None)
         log.warning("noyau mort (%s) : redémarrage", cause)
         apercu = self.apercu.rstrip("\n")
         return (prefixe + (apercu + "\n" if apercu else "") + MORT.format(cause) + ("" if lance else NON_LANCE)
@@ -757,11 +705,12 @@ class Noyau:
 
     def memoire_mo(self) -> Optional[int]:
         """Mémoire résidente du processus du noyau (sans ses travaux de fond), en Mo ; None si elle ne se lit pas."""
-        return None if self.processus is None else memoire_residente_mo(self.processus.pid)
+        return None if self.processus is None else residente_mo(self.processus.pid)
 
     def envoyer(self, code: str, timeout_s: int, faits: Optional[Dict[str, Any]] = None, amorce: bool = False) -> None:
         self.numero += 1
         requete: Dict[str, Any] = {"code": code, "timeout_s": timeout_s, CELLULE: self.numero,
+                                   MEMOIRE: self.seuil_memoire_mo,
                                    **({"faits": faits} if faits is not None else {}), **({AMORCE: True} if amorce else {})}
         self.ecrire(json.dumps(requete, ensure_ascii=False))
 

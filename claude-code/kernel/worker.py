@@ -52,7 +52,7 @@ from kernel import cellule, tubes  # noqa: E402
 from kernel.output import (  # noqa: E402
     COMPLET_MAX, DANS_SORTIE, PLACE, PLACE_MAX, PLACE_OK, Capture, borne, resume_traceback, tronque,
 )
-from kernel import pack  # noqa: E402
+from kernel import memoire, pack  # noqa: E402
 from kernel.pack import PREFIXE_DANS_LE_NOYAU, prendre_lien  # noqa: E402
 from kernel.projet import ajouter as ajouter_projet  # noqa: E402
 from kernel.serveurs_mcp import Espace, McpError  # noqa: E402
@@ -286,12 +286,25 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
             reponse = executer(str(requete["code"]), numero, espace, limite, apercu if marque else None)
             if requete.get(cellule.AMORCE) is True:
                 socle |= set(espace)
+            else:
+                alerter_memoire(reponse, espace, socle, requete.get(cellule.MEMOIRE))
         except KeyboardInterrupt:
             reponse = {"sortie": "KeyboardInterrupt\n", "ok": False}
         finally:
             cellule.finir()
         reponse.update(noms_definis(espace, socle), **marque)
         repondre(reponses, reponse)
+
+
+def alerter_memoire(reponse: Dict[str, Any], espace: Dict[str, Any], socle: Set[str], seuil: object) -> None:
+    """Mémoire rendue après la cellule et, au-delà du seuil de la requête (`memoire.SEUIL_MO` sans seuil valable), la
+    ligne d'alerte ajoutée au bout de la sortie, que la coupe du pilote garde (`kernel/memoire.py`)."""
+    try:
+        ligne = memoire.apres_cellule(espace, socle, seuil if type(seuil) is int and seuil > 0 else memoire.SEUIL_MO)
+    except KeyboardInterrupt:
+        return  # le délai de la cellule est passé pendant la mesure : la sortie part sans la ligne
+    if ligne:
+        reponse["sortie"] = str(reponse["sortie"]).rstrip("\n") + "\n" + ligne + "\n"
 
 
 def repondre(reponses: Canal, reponse: Dict[str, Any]) -> None:
