@@ -13,10 +13,20 @@ libre et ses plus grosses variables (taille estimée par échantillons, `taille_
 Sous Windows, la mémoire résidente ne se lit pas : rien n'est dit. Sous Linux, le pilote met en plus le worker en
 tête des victimes du manque de mémoire (`prioriser_pour_oom`) : c'est lui qui meurt, le dit et repart
 (`kernel.Noyau.mort`), plutôt qu'un voisin.
+
+Constat du 26/12/2026 : une cellule qui lisait en entier 9 Go de journaux de session (fichiers jusqu'à 240 Mo) a
+fait arrêter par systemd-oomd toute la session de l'agent. systemd-oomd tue un cgroup entier sur la pression mémoire,
+sans regarder `oom_score_adj` : la priorité ne protège donc pas la session. Sous Linux, chaque cellule tourne sous un
+plafond (`plafonner`, `RLIMIT_DATA` : la mémoire privée inscriptible, pas les réservations d'adresses) : ce que le
+noyau tenait à son départ plus la moitié de la mémoire libre (`budget_mo`, PLANCHER_CELLULE_MO au moins ;
+`TOKFIT_KERNEL_CELL_MB` le fixe, 0 l'enlève). Au-delà, l'allocation échoue : la cellule lève `MemoryError`,
+l'état du noyau reste et la sortie finit par la ligne `EPUISEE`. Le plafond est levé après la cellule ; un processus
+lancé pendant la cellule (`shell`, `job`) le garde, à sa propre mesure.
 """
 from __future__ import annotations
 
 import collections
+import contextlib
 import gc
 import itertools
 import os
@@ -25,7 +35,7 @@ import sys
 import time
 from pathlib import Path
 from types import (BuiltinFunctionType, CodeType, FrameType, FunctionType, MethodType, ModuleType, TracebackType)
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple
 
 from kernel import tubes
 
@@ -52,6 +62,14 @@ ALERTE = "[kernel memory {taille} (over {seuil}{libre}): {noms}]"
 LIBRE = "; {} free on this machine"
 NOMS = "largest names {}; del those you no longer need"
 SANS_NOM = "no large variable left: memory held by imported modules, or kept by Python after freeing"
+# Plafond d'une cellule (`plafonner`) : au-delà de ce que le noyau tient à son départ, la mémoire libre divisée par
+# PART_CELLULE, PLANCHER_CELLULE_MO au moins ; VARIABLE_CELLULE le fixe en Mo (0 : pas de plafond).
+PART_CELLULE = 2
+PLANCHER_CELLULE_MO = 256
+VARIABLE_CELLULE = "TOKFIT_KERNEL_CELL_MB"
+EPUISEE = ("[out of memory: a cell may take {budget} beyond what the kernel already held (half the free memory), so "
+           "the session is not killed; the kernel and its variables are intact. Read big files in chunks or line by "
+           "line, keep only what you need, del large variables]")
 
 # Ni données du modèle ni conteneurs à parcourir : modules, classes, fonctions (leurs globales sont l'espace entier).
 IGNORES = (ModuleType, type, FunctionType, BuiltinFunctionType, MethodType, CodeType, FrameType, TracebackType)
@@ -161,6 +179,76 @@ def seuil_effectif(seuil_mo: int, residente: int, libre: Optional[int]) -> int:
     if libre is None:
         return seuil_mo
     return min(seuil_mo, max(PLANCHER_MO, (residente + libre) // PART_LIBRE))
+
+
+def donnees_octets() -> Optional[int]:
+    """Linux : la mémoire privée inscriptible de ce processus (`VmData`, ce que compte `RLIMIT_DATA`), en octets ;
+    None ailleurs."""
+    try:
+        status = Path("/proc/self/status").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    for ligne in status.splitlines():
+        if ligne.startswith("VmData:"):
+            return int(ligne.split()[1]) * 1024
+    return None
+
+
+def budget_mo(env: Mapping[str, str], libre: Optional[int]) -> Optional[int]:
+    """Ce qu'une cellule peut prendre en plus de ce que le noyau tient, en Mo : VARIABLE_CELLULE si elle vaut un entier
+    (0 : None, pas de plafond), sinon la mémoire `libre` divisée par PART_CELLULE, PLANCHER_CELLULE_MO au moins ;
+    None si la mémoire libre ne se lit pas."""
+    fixe = env.get(VARIABLE_CELLULE, "").strip()
+    if fixe.isdigit():
+        return int(fixe) or None
+    if libre is None:
+        return None
+    return max(PLANCHER_CELLULE_MO, libre // PART_CELLULE)
+
+
+_LIMITE_D_ORIGINE: List[Tuple[int, int]] = []  # (souple, dure) de RLIMIT_DATA avant la première cellule plafonnée
+
+
+@contextlib.contextmanager
+def plafonner(env: Mapping[str, str] = os.environ) -> Iterator[Optional[int]]:
+    """Linux : pendant le bloc, `RLIMIT_DATA` vaut la mémoire privée du noyau plus `budget_mo` (sans dépasser la
+    limite dure) ; rend ce budget en Mo, ou None sans plafond (autre système, mémoire illisible, variable à 0). Après
+    le bloc, la limite d'avant la première cellule revient, même si un retour précédent a été manqué."""
+    plafond: Optional[int] = None
+    budget: Optional[int] = None
+    resource: Optional[ModuleType] = None
+    donnees = donnees_octets()
+    if donnees is not None:
+        budget = budget_mo(env, libre_mo())
+    if budget is not None:
+        try:
+            import resource  # POSIX seulement
+        except ImportError:
+            resource = None
+    if resource is not None and budget is not None and donnees is not None:
+        if not _LIMITE_D_ORIGINE:
+            _LIMITE_D_ORIGINE.append(resource.getrlimit(resource.RLIMIT_DATA))
+        souple, dure = _LIMITE_D_ORIGINE[0]
+        plafond = donnees + budget * 2 ** 20
+        if dure != resource.RLIM_INFINITY:
+            plafond = min(plafond, dure)
+        if souple != resource.RLIM_INFINITY and souple <= plafond:
+            plafond = None  # une limite déjà plus basse, posée avant le noyau, reste seule
+        else:
+            try:
+                resource.setrlimit(resource.RLIMIT_DATA, (plafond, dure))
+            except (ValueError, OSError):
+                plafond = None
+    try:
+        yield budget if plafond is not None else None
+    finally:
+        if plafond is not None and resource is not None:
+            resource.setrlimit(resource.RLIMIT_DATA, _LIMITE_D_ORIGINE[0])
+
+
+def epuisee(budget: int) -> str:
+    """La ligne qui finit la sortie d'une cellule arrêtée par son plafond (`MemoryError`), `budget` en Mo."""
+    return EPUISEE.format(budget=taille_mo(budget))
 
 
 def _rendeur() -> Optional[Callable[[], object]]:

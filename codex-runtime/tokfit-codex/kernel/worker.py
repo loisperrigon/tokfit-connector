@@ -34,6 +34,7 @@ comptés par l'amorce (`__usage__`) remontent avec la réponse, puis repartent �
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import linecache
 import os
@@ -180,7 +181,9 @@ def noms_definis(espace: Dict[str, Any], socle: Set[str]) -> Dict[str, List[str]
 
 
 def executer(code: str, numero: int, espace: Dict[str, Any], limite: int,
-             apercu: Optional[Apercu] = None) -> Dict[str, Any]:
+             apercu: Optional[Apercu] = None, plafonnee: bool = False) -> Dict[str, Any]:
+    """Exécute une cellule ; `plafonnee` : sous le plafond de mémoire (`memoire.plafonner`), et une `MemoryError`
+    finit la sortie par la ligne qui le dit (`memoire.epuisee`), gardée par la coupe."""
     nom = CELLULE.format(numero)
     linecache.cache[nom] = (len(code), None, code.splitlines(True), nom)
     capture = Capture(COMPLET_MAX)
@@ -190,21 +193,25 @@ def executer(code: str, numero: int, espace: Dict[str, Any], limite: int,
     espace[FINI] = None
     espace.pop(PLACE, None)
     ok = True
+    budget: Optional[int] = None
+    manque = False
     try:
-        corps, derniere = compiler(code, nom)
-        if corps is not None:
-            exec(corps, espace)
-        if derniere is not None:
-            valeur = eval(derniere, espace)
-            if valeur is not None:
-                espace["_"] = valeur
-                # Une chaîne (lire, carte…) se lit telle quelle : son repr échapperait chaque saut de ligne.
-                capture.write((valeur if isinstance(valeur, str) else repr(valeur)) + "\n")
+        with memoire.plafonner() if plafonnee else contextlib.nullcontext() as budget:
+            corps, derniere = compiler(code, nom)
+            if corps is not None:
+                exec(corps, espace)
+            if derniere is not None:
+                valeur = eval(derniere, espace)
+                if valeur is not None:
+                    espace["_"] = valeur
+                    # Une chaîne (lire, carte…) se lit telle quelle : son repr échapperait chaque saut de ligne.
+                    capture.write((valeur if isinstance(valeur, str) else repr(valeur)) + "\n")
     except KeyboardInterrupt as interruption:
         ok = False
         capture.write(f"KeyboardInterrupt{ligne_interrompue(interruption.__traceback__, nom, code)}\n")
     except BaseException as erreur:  # noqa: BLE001 - l'erreur du code est le résultat rendu au modèle
         ok = False
+        manque = isinstance(erreur, MemoryError)
         if isinstance(erreur, SystemExit) and erreur.code in (None, 0):
             ok = True
         else:
@@ -220,6 +227,8 @@ def executer(code: str, numero: int, espace: Dict[str, Any], limite: int,
     sortie, marge = borne(complete, limite, espace.pop(PLACE, None), DANS_SORTIE)
     if sortie != complete:
         espace["_output"] = espace["_sortie"] = complete  # `_sortie` : ancien nom, gardé en alias
+    if manque and budget is not None:
+        sortie = sortie.rstrip("\n") + "\n" + memoire.epuisee(budget) + "\n"
     return {"sortie": sortie, "ok": ok, "marge": marge,
             "fini": str(fini) if ok and fini is not None else None,
             "usage": {cle: n for cle, n in usage.items() if isinstance(cle, str) and type(n) is int}
@@ -283,8 +292,10 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
             pack.faits_du_fil = faits if isinstance(faits, dict) else None
             # Aperçus seulement pour un pilote qui annonce sa cellule (0.7.64 et après) : un serveur plus ancien resté
             # en mémoire, qui relance ce worker après une mise à jour en place, prenait l'aperçu pour la réponse.
-            reponse = executer(str(requete["code"]), numero, espace, limite, apercu if marque else None)
-            if requete.get(cellule.AMORCE) is True:
+            amorce = requete.get(cellule.AMORCE) is True
+            reponse = executer(str(requete["code"]), numero, espace, limite, apercu if marque else None,
+                               plafonnee=not amorce)
+            if amorce:
                 socle |= set(espace)
             else:
                 alerter_memoire(reponse, espace, socle, requete.get(cellule.MEMOIRE))
