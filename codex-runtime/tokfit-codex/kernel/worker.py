@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import importlib
 import json
 import linecache
 import os
@@ -84,6 +85,17 @@ IMAGES_OK = "__images_ok__"
 TYPES_IMAGE = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 IMAGES_MAX = 4
 LIGNE_MAX = 200  # longueur gardée de la ligne interrompue citée après KeyboardInterrupt
+# Fonctions de la bibliothèque standard qu'une cellule remplace sans le voir (constat du 27/12/2026 : pour simuler un
+# module, `EL.time.sleep = lambda s: None`, alors que `EL.time` est le module `time` de tout le noyau ; les
+# `time.sleep(112)` des cellules suivantes rendaient la main tout de suite, l'agent a cru le noyau en cause et une
+# boucle d'attente a envoyé des ssh en rafale). Le remplacement reste, voulu ou non : une ligne le dit une fois, à la
+# fin de la sortie de la cellule, avec l'original gardé dans `_originals` pour le remettre.
+SURVEILLES = ("builtins", "time", "os", "os.path", "subprocess", "shutil", "socket", "datetime", "random", "json")
+ORIGINAUX = "_originals"
+REMPLACES_MAX = 3  # noms cités, puis « +N »
+REMPLACES = ("[this cell replaced {noms}: the change lasts in every later cell, the module being shared; "
+             "to undo it: {nom} = " + ORIGINAUX + "['{nom}']]")
+ABSENT = object()  # attribut retiré du module
 
 
 def compiler(code: str, nom: str) -> Tuple[Optional[CodeType], Optional[CodeType]]:
@@ -163,6 +175,56 @@ class Apercu:
             self.vue = capture.ecrits
             texte = tronque(capture.valeur(), self.limite)
             self.canal.ecrire(json.dumps({cellule.APERCU: texte, **cellule.marque()}, ensure_ascii=False) + "\n")
+
+
+class Remplacements:
+    """Les fonctions publiques des modules SURVEILLES relevées au démarrage du worker, avant toute cellule, et celles
+    qu'une cellule a remplacées (ou retirées) depuis. Une fonction rechargée (`importlib.reload`) n'est pas un
+    remplacement : même module et même nom, sans `__wrapped__` (une enveloppe de `functools.wraps` en est un)."""
+
+    def __init__(self) -> None:
+        self.originaux: Dict[str, object] = {}
+        self.dits: Dict[str, object] = {}  # remplacement déjà signalé, par nom : dit une fois
+        for nom_module in SURVEILLES:
+            module = importlib.import_module(nom_module)
+            for nom, valeur in vars(module).items():
+                if not nom.startswith("_") and callable(valeur):
+                    self.originaux[f"{nom_module}.{nom}"] = valeur
+
+    def nouveaux(self) -> List[str]:
+        """Les noms remplacés depuis le relevé et pas encore signalés sous ce remplacement-là."""
+        nouveaux: List[str] = []
+        for cle, original in self.originaux.items():
+            nom_module, nom = cle.rsplit(".", 1)
+            module = sys.modules.get(nom_module)
+            actuelle = getattr(module, nom, ABSENT) if module is not None else ABSENT
+            if actuelle is original or recharge(actuelle, original):
+                self.dits.pop(cle, None)
+            elif cle not in self.dits or self.dits[cle] is not actuelle:
+                self.dits[cle] = actuelle
+                nouveaux.append(cle)
+        return nouveaux
+
+    def signaler(self, reponse: Dict[str, Any], espace: Dict[str, Any]) -> None:
+        """Ajoute à la sortie la ligne REMPLACES s'il y a du nouveau ; les originaux vont dans `_originals`."""
+        noms = self.nouveaux()
+        if not noms:
+            return
+        gardes = espace.get(ORIGINAUX)
+        if not isinstance(gardes, dict):
+            gardes = espace[ORIGINAUX] = {}
+        gardes.update({nom: self.originaux[nom] for nom in noms})
+        cites = ", ".join(noms[:REMPLACES_MAX]) + (f" +{len(noms) - REMPLACES_MAX}" if len(noms) > REMPLACES_MAX else "")
+        reponse["sortie"] = (str(reponse["sortie"]).rstrip("\n") + "\n" if reponse["sortie"] else "") \
+            + REMPLACES.format(noms=cites, nom=noms[0]) + "\n"
+
+
+def recharge(actuelle: object, original: object) -> bool:
+    """Vrai si `actuelle` est l'original rechargé (`importlib.reload`) : même module, même nom qualifié, sans
+    `__wrapped__`."""
+    module, nom = getattr(original, "__module__", None), getattr(original, "__qualname__", None)
+    return (actuelle is not ABSENT and module is not None and nom is not None and not hasattr(actuelle, "__wrapped__")
+            and getattr(actuelle, "__module__", None) == module and getattr(actuelle, "__qualname__", None) == nom)
 
 
 def noms_definis(espace: Dict[str, Any], socle: Set[str]) -> Dict[str, List[str]]:
@@ -269,6 +331,7 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
     reponses = Canal(os.fdopen(fd_reponses, "w", encoding="utf-8", newline="\n"))
     cellule.ouvrir(reponses)
     apercu = Apercu(reponses, limite)
+    remplacements = Remplacements()
     socle = set(espace)
     numero = 0
     while True:
@@ -283,6 +346,7 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
             continue
         numero += 1
         marque: Dict[str, int] = {}
+        amorce = False
         try:
             requete = json.loads(ligne)
             demande = requete.get(cellule.CELLULE)
@@ -303,6 +367,8 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
             reponse = {"sortie": "KeyboardInterrupt\n", "ok": False}
         finally:
             cellule.finir()
+        if not amorce:
+            remplacements.signaler(reponse, espace)
         reponse.update(noms_definis(espace, socle), **marque)
         repondre(reponses, reponse)
 
