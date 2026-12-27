@@ -405,6 +405,7 @@ def dossier_courant() -> Optional[str]:
 
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal.default_int_handler)
+    memoire.proteger_les_enfants()  # avant toute cellule, et avant le relevé des fonctions de la bibliothèque standard
     if len(sys.argv) > 4:
         tubes.ecouter_interruptions(tubes.ouvrir(sys.argv[4], ecriture=False))
     prendre_lien()

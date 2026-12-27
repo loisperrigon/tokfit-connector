@@ -20,22 +20,30 @@ sans regarder `oom_score_adj` : la priorité ne protège donc pas la session. So
 plafond (`plafonner`, `RLIMIT_DATA` : la mémoire privée inscriptible, pas les réservations d'adresses) : ce que le
 noyau tenait à son départ plus la moitié de la mémoire libre (`budget_mo`, PLANCHER_CELLULE_MO au moins ;
 `TOKFIT_KERNEL_CELL_MB` le fixe, 0 l'enlève). Au-delà, l'allocation échoue : la cellule lève `MemoryError`,
-l'état du noyau reste et la sortie finit par la ligne `EPUISEE`. Le plafond est levé après la cellule ; un processus
-lancé pendant la cellule (`shell`, `job`) le garde, à sa propre mesure.
+l'état du noyau reste et la sortie finit par la ligne `EPUISEE`. Le plafond est levé après la cellule.
+
+Constat du 27/12/2026 : une limite de `setrlimit` passe à tout processus lancé, et celle-ci est absolue (la mémoire du
+noyau plus le budget) : un `shell`, un `job` ou un build lancé pendant une cellule était borné à ~1,5 Go, et un job de
+fond le restait après elle. Le plafond est donc levé le temps de chaque lancement (`proteger_les_enfants`, posé au
+démarrage du worker) : `subprocess.Popen`, `os.system`, `os.posix_spawn(p)`, `_posixsubprocess.fork_exec`
+(multiprocessing) et `os.fork` (`os.register_at_fork`). Pendant ce temps, court sauf pour `os.system` qui attend la
+commande, les autres fils du noyau ne sont pas plafonnés.
 """
 from __future__ import annotations
 
 import collections
 import contextlib
+import functools
 import gc
 import itertools
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import (BuiltinFunctionType, CodeType, FrameType, FunctionType, MethodType, ModuleType, TracebackType)
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, TypeVar
 
 from kernel import tubes
 
@@ -207,13 +215,92 @@ def budget_mo(env: Mapping[str, str], libre: Optional[int]) -> Optional[int]:
 
 
 _LIMITE_D_ORIGINE: List[Tuple[int, int]] = []  # (souple, dure) de RLIMIT_DATA avant la première cellule plafonnée
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+class _Plafond:
+    """La limite souple de `RLIMIT_DATA` que veut le worker : le plafond de la cellule en cours (`poser`), sauf pendant
+    un lancement de processus (`lancer` … `lance`, imbriqués et entre fils), où la limite d'origine revient pour que
+    l'enfant en hérite."""
+
+    def __init__(self) -> None:
+        self.verrou = threading.Lock()
+        self.plafond: Optional[int] = None
+        self.lancements = 0
+        self.posee: Optional[int] = None  # limite souple posée par ce worker, None : celle d'origine
+
+    def _appliquer(self, toujours: bool = False) -> None:
+        """Sous le verrou : pose la limite voulue si elle change (`toujours` : même sans changement)."""
+        voulue = self.plafond if self.lancements == 0 else None
+        if (voulue == self.posee and not toujours) or not _LIMITE_D_ORIGINE:
+            return
+        import resource  # POSIX seulement : _LIMITE_D_ORIGINE n'est relevée que là
+        souple, dure = _LIMITE_D_ORIGINE[0]
+        resource.setrlimit(resource.RLIMIT_DATA, (souple if voulue is None else voulue, dure))
+        self.posee = voulue
+
+    def poser(self, plafond: Optional[int]) -> None:
+        """Le plafond de la cellule (None : la limite d'origine) ; ValueError ou OSError si `setrlimit` le refuse."""
+        with self.verrou:
+            self.plafond = plafond
+            try:
+                self._appliquer(toujours=True)  # un retour manqué ne reste pas
+            except (ValueError, OSError):
+                self.plafond = None
+                raise
+
+    def lancer(self) -> None:
+        with self.verrou:
+            self.lancements += 1
+            self._appliquer()
+
+    def lance(self) -> None:
+        with self.verrou:
+            self.lancements -= 1
+            self._appliquer()
+
+    def oublier(self) -> None:
+        """Dans l'enfant d'un `os.fork` : il a la limite d'origine (levée pour le lancement) et aucune cellule."""
+        self.verrou = threading.Lock()
+        self.plafond, self.lancements, self.posee = None, 0, None
+
+    def hors_plafond(self, fonction: F) -> F:
+        """`fonction` qui lance un processus, appelée sous la limite d'origine."""
+        @functools.wraps(fonction)
+        def enveloppe(*args: Any, **kwargs: Any) -> Any:
+            self.lancer()
+            try:
+                return fonction(*args, **kwargs)
+            finally:
+                self.lance()
+        return enveloppe  # type: ignore[return-value]
+
+
+_PLAFOND = _Plafond()
+_PROTEGE: List[bool] = []
+
+
+def proteger_les_enfants() -> None:
+    """POSIX : chaque façon de lancer un processus depuis le worker le lance sous la limite d'origine, jamais sous le
+    plafond d'une cellule ; une fois par processus, au démarrage du worker (avant toute cellule)."""
+    if _PROTEGE or tubes.WINDOWS:
+        return
+    _PROTEGE.append(True)
+    subprocess.Popen._execute_child = _PLAFOND.hors_plafond(subprocess.Popen._execute_child)  # type: ignore[attr-defined]
+    for nom in ("system", "posix_spawn", "posix_spawnp"):
+        if hasattr(os, nom):
+            setattr(os, nom, _PLAFOND.hors_plafond(getattr(os, nom)))
+    import _posixsubprocess  # POSIX ; appelé directement par multiprocessing (spawnv_passfds : forkserver, spawn)
+    _posixsubprocess.fork_exec = _PLAFOND.hors_plafond(_posixsubprocess.fork_exec)
+    os.register_at_fork(before=_PLAFOND.lancer, after_in_parent=_PLAFOND.lance, after_in_child=_PLAFOND.oublier)
 
 
 @contextlib.contextmanager
 def plafonner(env: Mapping[str, str] = os.environ) -> Iterator[Optional[int]]:
     """Linux : pendant le bloc, `RLIMIT_DATA` vaut la mémoire privée du noyau plus `budget_mo` (sans dépasser la
-    limite dure) ; rend ce budget en Mo, ou None sans plafond (autre système, mémoire illisible, variable à 0). Après
-    le bloc, la limite d'avant la première cellule revient, même si un retour précédent a été manqué."""
+    limite dure), hors lancements de processus (`proteger_les_enfants`) ; rend ce budget en Mo, ou None sans plafond
+    (autre système, mémoire illisible, variable à 0). Après le bloc, la limite d'avant la première cellule revient, même
+    si un retour précédent a été manqué."""
     plafond: Optional[int] = None
     budget: Optional[int] = None
     resource: Optional[ModuleType] = None
@@ -236,14 +323,14 @@ def plafonner(env: Mapping[str, str] = os.environ) -> Iterator[Optional[int]]:
             plafond = None  # une limite déjà plus basse, posée avant le noyau, reste seule
         else:
             try:
-                resource.setrlimit(resource.RLIMIT_DATA, (plafond, dure))
+                _PLAFOND.poser(plafond)
             except (ValueError, OSError):
                 plafond = None
     try:
         yield budget if plafond is not None else None
     finally:
-        if plafond is not None and resource is not None:
-            resource.setrlimit(resource.RLIMIT_DATA, _LIMITE_D_ORIGINE[0])
+        if plafond is not None:
+            _PLAFOND.poser(None)
 
 
 def epuisee(budget: int) -> str:
