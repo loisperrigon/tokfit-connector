@@ -12,7 +12,7 @@
     "tokfit-codex/kernel/output.py": "3e9775926aa2dc406529cb30f63e9b974baf24938893db0dc4f16e2fd9b2553f",
     "tokfit-codex/kernel/pack.py": "473cc0412955ae6d02dda609e4f98d6c511e046749ab08562722a7879f102db5",
     "tokfit-codex/kernel/projet.py": "f478647506d37a38118e461f61c97abaa7705a48707d6e14810c972e3952fe85",
-    "tokfit-codex/kernel/server.py": "e401a5480604487f40ac4af9ef3f462ae23215219f44d73fda3de6dd804f6983",
+    "tokfit-codex/kernel/server.py": "8ea1d4ba65f457ba76cf7b96486f847609b5d62bb06a0e29f8926c5419aadaab",
     "tokfit-codex/kernel/serveurs_mcp.py": "57ef87861ab0c67315927e355a381135bc75caaa6f74ff62a014021a3e457083",
     "tokfit-codex/kernel/tubes.py": "014824115c37e53965caccb159cfca086f13d78c98ddad4c63a97ae6a55561ed",
     "tokfit-codex/kernel/worker.py": "ca8e7785ae1b8a95b8cbd065ccb9cc563e0e61666544edca9f14ec4b77d1788d",
@@ -26,5 +26,5 @@
     "tokfit-codex/runtime/process.py": "95754ed72c286d4304dd2d1ff2c8c736c1f37e8f614d036ff3b36fe7d4fe1d49",
     "tokfit-codex/runtime/relay.py": "fd78f484902843e39ec6ea663468fd9ab9f0164da8d1f4785a70417c08956925"
   },
-  "version": "0.7.70"
+  "version": "0.7.71"
 }

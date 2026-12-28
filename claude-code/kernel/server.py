@@ -120,8 +120,13 @@ ANNEXE = ("[an earlier call to agir is still running ({} s so far, its timeout: 
 PANNE = ("[internal error in tokfit's kernel server ({}): this call's output is lost and its code may or may not "
          "have run; call agir again]")
 ANNEXE_ENCORE = "[side kernel: the earlier call to agir is still running ({} s so far)]\n"
-ANNEXE_OCCUPEE = ("[an earlier call to agir and a side call are both still running: your code was not run; their output "
-                  "comes back to you on its own, as a message, when they end]")
+# Les deux noyaux de l'agent occupés : rendu dès que l'appel de l'annexe a lui aussi passé le seuil du client, sinon à la
+# borne. L'attendre jusqu'à la borne puis refuser sans issue laissait l'agent bloqué (constat du 28/12/2026 : deux
+# attentes en tâche de fond, chaque appel suivant refusé après 110 s, TaskStop trouvé seul).
+ANNEXE_OCCUPEE = ("[an earlier call to agir and a side call are both still running: your code was not run. Each one's "
+                  "output comes back to you on its own, as a message, when it ends: end your turn now, saying what you "
+                  "are waiting for; to run code before that, stop one of them with TaskStop (its kernel keeps its "
+                  "state)]")
 # Pas de l'attente de son tour en session interactive : l'appel qui tient le noyau a-t-il passé le seuil du client ?
 PAS_TOUR_S = 0.1
 ARRET_S = 2.0
@@ -376,6 +381,23 @@ def dossier_de(arguments: Dict[str, Any], defaut: str) -> str:
 Tour = Literal["tour", "annexe", "occupe"]
 
 
+def attendre_verrou(verrou: threading.Lock, attente_s: float, seuil_s: Optional[float],
+                    depuis: Callable[[], Optional[float]]) -> bool:
+    """`verrou` pris dans `attente_s` (négatif : sans limite) ; faux au bout de `attente_s`, ou dès que l'appel qui le
+    tient, arrivé à `depuis()`, a passé le seuil du client (`seuil_s`, session interactive) : le client l'a passé en
+    tâche de fond, l'attendre ferait passer l'appel qui attend en tâche de fond à son tour sans avoir rien fait."""
+    if seuil_s is None:
+        return verrou.acquire(timeout=attente_s)
+    fin = time.monotonic() + attente_s
+    while True:
+        reste = fin - time.monotonic()
+        if verrou.acquire(timeout=max(0.0, min(PAS_TOUR_S, reste))):
+            return True
+        arrivee = depuis()
+        if reste <= 0 or (arrivee is not None and time.monotonic() - arrivee >= seuil_s):
+            return False
+
+
 @dataclass
 class Poste:
     """Le noyau d'un agent : un appel à la fois (`verrou`) ; `appels` en cours ou en attente le protègent de l'arrêt.
@@ -391,6 +413,8 @@ class Poste:
     depuis: Optional[float] = None
     annexe: Optional[Noyau] = None
     verrou_annexe: threading.Lock = field(default_factory=threading.Lock)
+    # Arrivée de l'appel qui tient `verrou_annexe` ; None entre deux appels de l'annexe.
+    depuis_annexe: Optional[float] = None
     # Arrivée de l'appel en tâche de fond dont l'annexe a déjà dit le mode d'emploi (`ANNEXE`).
     annoncee: Optional[float] = None
 
@@ -398,16 +422,13 @@ class Poste:
         """`verrou` pris dans `attente_s` (négatif : sans limite) : "tour" ; sinon "occupe". En session interactive
         (`seuil_s`), l'attente s'arrête dès que l'appel qui le tient a passé le seuil du client : "annexe", comme au
         bout de `attente_s`, l'appel passant sinon lui-même en tâche de fond sans avoir rien fait."""
-        if seuil_s is None:
-            return "tour" if self.verrou.acquire(timeout=attente_s) else "occupe"
-        fin = time.monotonic() + attente_s
-        while True:
-            reste = fin - time.monotonic()
-            if self.verrou.acquire(timeout=max(0.0, min(PAS_TOUR_S, reste))):
-                return "tour"
-            depuis = self.depuis
-            if reste <= 0 or (depuis is not None and time.monotonic() - depuis >= seuil_s):
-                return "annexe"
+        if attendre_verrou(self.verrou, attente_s, seuil_s, lambda: self.depuis):
+            return "tour"
+        return "occupe" if seuil_s is None else "annexe"
+
+    def prendre_l_annexe(self, attente_s: float, seuil_s: float) -> bool:
+        """`verrou_annexe` pris dans `attente_s`, sauf si l'appel qui le tient est lui aussi passé en tâche de fond."""
+        return attendre_verrou(self.verrou_annexe, attente_s, seuil_s, lambda: self.depuis_annexe)
 
     def au_repos(self) -> bool:
         """Aucun appel en cours ni en attente, et chacun de ses noyaux lancé et entre deux cellules (verrou du serveur
@@ -716,11 +737,13 @@ class Serveur:
         return True
 
     def a_cote(self, ident: Any, poste: Poste, code: str, delai: int, faits: Optional[Dict[str, Any]],
-               attente_s: float) -> Optional[Execution]:
-        """Code d'un appel arrivé pendant une cellule que le client a passée en tâche de fond : dans l'annexe du poste,
-        démarrée au besoin, après l'appel qui l'occupe s'il finit dans `attente_s` ; None : appel annulé."""
-        if not poste.verrou_annexe.acquire(timeout=max(0.0, attente_s)):
+               arrivee: float, fond: Fond) -> Optional[Execution]:
+        """Code d'un appel arrivé (à `arrivee`) pendant une cellule que le client a passée en tâche de fond : dans
+        l'annexe du poste, démarrée au besoin, après l'appel qui l'occupe s'il finit avant la borne du client et sans
+        passer lui-même en tâche de fond ; None : appel annulé."""
+        if not poste.prendre_l_annexe(fond.borne_s - (time.monotonic() - arrivee), fond.seuil_s):
             return Execution(ANNEXE_OCCUPEE, True)
+        poste.depuis_annexe = arrivee
         try:
             tete = poste.en_annexe()
             if poste.annexe is None:
@@ -732,6 +755,7 @@ class Serveur:
                 return None
             execution = poste.annexe.executer(code, delai, faits)
         finally:
+            poste.depuis_annexe = None
             poste.verrou_annexe.release()
         return execution._replace(sortie=tete + execution.sortie)
 
@@ -767,8 +791,7 @@ class Serveur:
                 return self.texte(ident, OCCUPE, erreur=False)
             if tour == "annexe":
                 assert fond is not None
-                a_cote = self.a_cote(ident, poste, code, delai, faits_de(arguments),
-                                     fond.borne_s - (time.monotonic() - arrivee))
+                a_cote = self.a_cote(ident, poste, code, delai, faits_de(arguments), arrivee, fond)
                 if a_cote is None:
                     return self.texte(ident, "", erreur=False)  # annulé : la réponse n'est pas écrite
                 execution, prefixe = a_cote, ""
