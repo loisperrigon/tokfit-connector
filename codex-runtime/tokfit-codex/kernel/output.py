@@ -7,6 +7,15 @@ from typing import List, Optional, Tuple
 MAX_SORTIE = 4000
 # Lignes gardées en priorité quand une sortie est coupée : erreurs et échecs de tests.
 ERREUR = re.compile(r"Traceback|error|FAIL|panicked|assert", re.IGNORECASE)
+# Ces lignes ne sont cherchées que dans une sortie qui dit un échec (ECHEC : traceback, code de sortie non nul, ligne
+# de journal d'erreur ou de test échoué), et jamais parmi les lignes de code (CODE). Retour d'un client du 29/12/2026 :
+# du code source lu par read, cat ou sed, commande réussie, perdait son passage utile au profit de ses
+# `throw new Error(...)` et `catch`, hors contexte ; il relisait ensuite par tranches. Même règle dans
+# service/kernel_pack/starter/system.py.
+ECHEC = re.compile(r"^Traceback \(most recent call last\)|^\[exit code -?[1-9]\d*\]|^(?:FAIL|FAILED|ERROR)\b"
+                   r"|(?:^|: )[\w.]*(?:Error|Exception|error(?:\[\w+\])?):\s|panicked at|test result: FAILED|^npm ERR!"
+                   r"|\b[1-9]\d* (?:failed|failing)\b", re.MULTILINE)
+CODE = re.compile(r"\b(?:throw|raise)\b|\bcatch\s*[({]|^\s*except\b|\bnew \w*Error\b|\.error\(|^\s*assert\b")
 # Parts de la place gardée : début de la sortie, puis lignes d'erreur au plus ; le reste va à la fin.
 PART_DEBUT = 0.2
 PART_ERREURS = 0.4
@@ -158,7 +167,7 @@ def ligne_de(texte: str, position: int) -> int:
 
 
 def erreurs_du_milieu(texte: str, debut: int, fin: int, place: int) -> Tuple[List[str], int]:
-    """Lignes d'erreur distinctes (ERREUR) entièrement comprises entre `debut` et `fin`, dans l'ordre, qui tiennent
+    """Lignes d'erreur distinctes (ERREUR, hors lignes de code CODE) entièrement comprises entre `debut` et `fin`, dans l'ordre, qui tiennent
     dans `place` caractères ; et la position où finit la dernière gardée (`debut` sans ligne gardée)."""
     gardees: List[str] = []
     vues = set()
@@ -169,7 +178,8 @@ def erreurs_du_milieu(texte: str, debut: int, fin: int, place: int) -> Tuple[Lis
         commence, position = position, position + len(ligne)
         if position > fin or taille == place:
             break
-        if commence < debut or ligne in vues or len(ligne) > place - taille or not ERREUR.search(ligne):
+        if (commence < debut or ligne in vues or len(ligne) > place - taille or not ERREUR.search(ligne)
+                or CODE.search(ligne)):
             continue
         affichee = ligne if ligne.endswith("\n") else ligne + "\n"
         if taille + len(affichee) > place:
@@ -183,8 +193,8 @@ def erreurs_du_milieu(texte: str, debut: int, fin: int, place: int) -> Tuple[Lis
 
 def tronque(texte: str, maximum: int = MAX_SORTIE, indice: str = "", premiere_ligne: int = 1) -> str:
     """Quand `texte` dépasse `maximum` caractères : garde son début, ses lignes d'erreur (Traceback, error, FAIL,
-    panicked, assert) en priorité, puis sa fin, la plus longue possible ; sans erreur au milieu, début et fin à parts
-    égales. Les numéros de ligne de la marque partent de `premiere_ligne` (morceau d'une sortie plus longue)."""
+    panicked, assert) en priorité si `texte` dit un échec (ECHEC), puis sa fin, la plus longue possible ; sans échec
+    ni erreur au milieu, début et fin à parts égales. Les numéros de ligne de la marque partent de `premiere_ligne` (morceau d'une sortie plus longue)."""
     if len(texte) <= maximum:
         return texte
     indice_erreurs = f"{indice}; distinct error lines kept"
@@ -193,7 +203,8 @@ def tronque(texte: str, maximum: int = MAX_SORTIE, indice: str = "", premiere_li
     place = max(maximum - len(marqueur(len(texte), indice_erreurs, pire)) - len(FIN_ERREURS), 2)
     tete = int(place * PART_DEBUT)
     queue_min = place - tete - int(place * PART_ERREURS)
-    erreurs, apres = erreurs_du_milieu(texte, tete, len(texte) - queue_min, place - tete - queue_min)
+    erreurs, apres = erreurs_du_milieu(texte, tete, len(texte) - queue_min, place - tete - queue_min) \
+        if ECHEC.search(texte) else ([], tete)
     if not erreurs:
         garde = max(maximum - len(marqueur(len(texte), indice, pire)), 2)
         debut = garde // 2
