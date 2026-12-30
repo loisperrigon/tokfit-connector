@@ -51,6 +51,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -65,7 +66,7 @@ from kernel.autoupdate import ensure_auto_update  # noqa: E402
 from kernel.antigravity_ready import OWNER, PLUGINS, Readiness  # noqa: E402
 from kernel.compte import compte, schema as schema_compte  # noqa: E402
 from kernel.cellule import PROLONGEE_MAX  # noqa: E402
-from kernel.kernel import TIMEOUT_MAX, Execution, Noyau  # noqa: E402
+from kernel.kernel import TIMEOUT_MAX, Execution, Noyau, plus_long  # noqa: E402
 from kernel.memoire import SEUIL_MO  # noqa: E402
 from kernel.output import MAX_SORTIE  # noqa: E402
 from kernel.serveurs_mcp import Resume  # noqa: E402
@@ -120,6 +121,16 @@ ANNEXE = ("[an earlier call to agir is still running ({} s so far, its timeout: 
 PANNE = ("[internal error in tokfit's kernel server ({}): this call's output is lost and its code may or may not "
          "have run; call agir again]")
 ANNEXE_ENCORE = "[side kernel: the earlier call to agir is still running ({} s so far)]\n"
+# Dans l'annexe, pendant l'appel en tâche de fond (constat du 30/12/2026, attente d'un déploiement de 10 min) : une
+# cellule coupée à son délai ne conseille pas de la relancer plus longue, l'annexe passerait en tâche de fond à son tour
+# et l'appel suivant serait refusé (`ANNEXE_OCCUPEE`) ; un nom inconnu (NameError) dit où sont les variables. Sans
+# cela, l'agent y cherchait une variable du noyau principal, puis y attendait la fin de l'appel, appel après appel.
+ANNEXE_DELAI = ("\n[side kernel: the earlier call to agir is still running, and waiting here does not bring its output "
+                "sooner: it comes back to you on its own, as a message, when it ends. End your turn, saying what you are "
+                "waiting for; other long work: job(command)]")
+ANNEXE_NOM = ("\n[side kernel: `{}` is not defined here: your variables are in the main kernel, still busy with the "
+              "earlier call to agir; redefine what you need here, or end your turn and wait for that call's output]")
+NOM_INCONNU = re.compile(r"NameError: name '(\w+)' is not defined")
 # Les deux noyaux de l'agent occupés : rendu dès que l'appel de l'annexe a lui aussi passé le seuil du client, sinon à la
 # borne. L'attendre jusqu'à la borne puis refuser sans issue laissait l'agent bloqué (constat du 28/12/2026 : deux
 # attentes en tâche de fond, chaque appel suivant refusé après 110 s, TaskStop trouvé seul).
@@ -450,6 +461,17 @@ class Poste:
     def noyaux(self) -> List[Noyau]:
         return [self.noyau] + ([self.annexe] if self.annexe is not None else [])
 
+    def conseil_annexe(self, duree_s: int) -> str:
+        """Conseil d'une cellule de l'annexe coupée à son délai (`Noyau.conseil_delai`) : `ANNEXE_DELAI` tant que
+        l'appel du noyau principal tourne, le conseil ordinaire ensuite."""
+        return ANNEXE_DELAI if self.depuis is not None else plus_long(duree_s)
+
+    def nom_absent(self, execution: Execution) -> Execution:
+        """Sortie d'un appel de l'annexe : un NameError, tant que l'appel du noyau principal tourne, dit où sont les
+        variables (`ANNEXE_NOM`)."""
+        nom = None if execution.ok or self.depuis is None else NOM_INCONNU.search(execution.sortie)
+        return execution if nom is None else execution._replace(sortie=execution.sortie + ANNEXE_NOM.format(nom[1]))
+
 
 class Libere(NamedTuple):
     """Noyau d'un agent arrêté entre deux de ses appels : ce que son appel suivant lui dit, et le dossier où il était."""
@@ -749,11 +771,11 @@ class Serveur:
             if poste.annexe is None:
                 assert self.amorce is not None
                 poste.annexe = Noyau(self.amorce, self.max_sortie, poste.noyau.cwd, self.vers,
-                                      seuil_memoire_mo=self.lourd_mo)
+                                      seuil_memoire_mo=self.lourd_mo, conseil_delai=poste.conseil_annexe)
                 tete += poste.annexe.demarrer()
             if not self.commencer(ident, poste.annexe):
                 return None
-            execution = poste.annexe.executer(code, delai, faits)
+            execution = poste.nom_absent(poste.annexe.executer(code, delai, faits))
         finally:
             poste.depuis_annexe = None
             poste.verrou_annexe.release()

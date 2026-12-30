@@ -48,7 +48,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from kernel import tubes
 from kernel.cellule import (
@@ -371,9 +371,10 @@ def plus_long(duree_s: int) -> str:
     return PLUS_LONG.format(encore)
 
 
-def coupee_sourde(duree_s: int) -> str:
-    """Cellule qui ignore l'interruption après son délai de `duree_s` : elle continue, état gardé."""
-    return TOURNE_ENCORE.format(duree_s) + plus_long(duree_s)
+def coupee_sourde(duree_s: int, conseil: Callable[[int], str] = plus_long) -> str:
+    """Cellule qui ignore l'interruption après son délai de `duree_s` : elle continue, état gardé ; `conseil` : ce
+    qui suit (`Noyau.conseil_delai`)."""
+    return TOURNE_ENCORE.format(duree_s) + conseil(duree_s)
 
 
 def joindre(precedente: Optional[Execution], execution: Execution) -> Execution:
@@ -396,8 +397,11 @@ class NoyauMort(Exception):
 class Noyau:
     def __init__(self, amorce: str = "", max_sortie: int = MAX_SORTIE, cwd: Optional[str] = None,
                  lien: Optional[Lien] = None, code: Optional[Dict[str, bytes]] = None,
-                 seuil_memoire_mo: int = SEUIL_MO) -> None:
+                 seuil_memoire_mo: int = SEUIL_MO, conseil_delai: Callable[[int], str] = plus_long) -> None:
         self.amorce = amorce
+        # Conseil qui suit une cellule coupée à son délai (durée en s) : `plus_long`, sauf dans le noyau annexe
+        # (`kernel/server.py`, `ANNEXE_DELAI`).
+        self.conseil_delai = conseil_delai
         # Mémoire résidente au-delà de laquelle le worker le dit après une cellule (`cellule.MEMOIRE`, `kernel/memoire.py`).
         self.seuil_memoire_mo = seuil_memoire_mo
         # Code que lance chaque démarrage (`CODE_DU_WORKER` : celui que le serveur a lu en même temps que le sien).
@@ -556,7 +560,7 @@ class Noyau:
                 if reponse is None:
                     coupee = self.couper(debut_precedente)
                     if coupee is None:
-                        return Execution(tronque(coupee_sourde(round(self.echeance - debut_precedente)) + NON_LANCE,
+                        return Execution(tronque(coupee_sourde(round(self.echeance - debut_precedente), self.conseil_delai) + NON_LANCE,
                                                  self.max_sortie), False)
                     prefixe = PRECEDENTE + coupee + "\n\n"
                 else:
@@ -586,7 +590,7 @@ class Noyau:
             coupee = self.couper(debut)
             if coupee is None:
                 return joindre(precedente, Execution(
-                    tronque(prefixe + coupee_sourde(round(self.echeance - debut)), self.max_sortie), False))
+                    tronque(prefixe + coupee_sourde(round(self.echeance - debut), self.conseil_delai), self.max_sortie), False))
             return joindre(precedente, Execution(tronque(prefixe + coupee, self.max_sortie), False))
         except NoyauMort:
             if self.ferme:
@@ -630,7 +634,7 @@ class Noyau:
         self.debut = None
         reponse = self.interrompre_jusqu_a(GRACE_S)
         if reponse is not None:
-            return f"{reponse['sortie']}[interrupted after {duree} s]{plus_long(duree)}"
+            return f"{reponse['sortie']}[interrupted after {duree} s]{self.conseil_delai(duree)}"
         log.warning("cellule sourde à SIGINT après %s s : elle continue, état gardé", duree)
         self.en_cours = True
         return None
