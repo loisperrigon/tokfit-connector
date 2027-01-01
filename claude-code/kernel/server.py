@@ -65,7 +65,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from kernel.autoupdate import ensure_auto_update  # noqa: E402
 from kernel.antigravity_ready import OWNER, PLUGINS, Readiness  # noqa: E402
 from kernel.compte import compte, schema as schema_compte  # noqa: E402
-from kernel.cellule import PROLONGEE_MAX  # noqa: E402
+from kernel.cellule import ATTENDRE_PRINCIPAL, PROLONGEE_MAX  # noqa: E402
 from kernel.kernel import TIMEOUT_MAX, Execution, Noyau, plus_long  # noqa: E402
 from kernel.memoire import SEUIL_MO  # noqa: E402
 from kernel.output import MAX_SORTIE  # noqa: E402
@@ -112,24 +112,40 @@ OCCUPE = ("[another call to this kernel is still running (the client moved it to
 # (constat du 23/12/2026 : une cinquantaine d'appels vides dans une session, 16 d'affilée pendant un déploiement de
 # 30 min, chacun relisant tout le contexte) ; le refuser en conseillant de finir le tour le laissait sans rien faire.
 # Le mode d'emploi est dit au premier appel de l'annexe pour cette cellule, une ligne courte ensuite.
+# Un fil dont la consigne interdit de finir son tour pendant une commande ne peut pas attendre ce réveil : il enchaînait
+# les `time.sleep(117)` dans l'annexe (constat du 01/01/2027 : plus de 100 appels pendant une longue mesure, chacun
+# relisant tout le contexte, et la sortie vue jusqu'à 117 s après la fin). `wait_earlier()` (`ATTENTE_DEF`) attend
+# côté serveur, rend la sortie dès la fin de l'appel, et celui-ci ne la rapporte pas une seconde fois (`REMIS`).
 ANNEXE = ("[an earlier call to agir is still running ({} s so far, its timeout: {} s): its output comes back to you on its "
-          "own, as a message, when it ends, even after your turn ends, so don't call agir to wait for it. Your code ran "
-          "meanwhile in a side kernel (same helpers, not your variables). Once nothing else is left, end your turn, "
-          "saying what you are waiting for: that output wakes you up]\n")
+          "own, as a message, when it ends, even after your turn ends. Your code ran meanwhile in a side kernel (same "
+          "helpers, not your variables). Once nothing else is left, end your turn, saying what you are waiting for: that "
+          "output wakes you up. If you must not end your turn, run wait_earlier() here, never a sleep: it returns as "
+          "soon as that call ends, with its output ({} s at most, then run it again)]\n")
+ATTENTE_DEF = ("def wait_earlier():\n"
+               "    \"\"\"Side kernel only: once this cell ends, waits for the earlier call to agir, still running in the "
+               "main kernel, and shows its output as soon as it ends (or says it is still running).\"\"\"\n"
+               f"    globals()[{ATTENDRE_PRINCIPAL!r}] = True\n")
+ATTENTE_FINIE = "[wait_earlier(): the earlier call to agir ended after {} s{}; its output:]\n"
+ATTENTE_ENCORE = ("[wait_earlier(): the earlier call to agir is still running ({} s so far, its timeout: {} s); run "
+                  "wait_earlier() again, or end your turn: its output wakes you up]\n")
+ATTENTE_SANS = ("[wait_earlier(): the earlier call to agir has ended; its output comes back to you on its own, as a "
+                "message]\n")
+# Réponse de l'appel du noyau principal dont `wait_earlier()` a déjà montré la sortie.
+REMIS = "[output already shown to you by wait_earlier() in a side call]"
 # Erreur du serveur pendant un appel (exception dans son fil) : rendue tout de suite, la trace dans le journal. Sans
 # elle, le client n'avait aucune réponse et abandonnait au bout de 1800 s (constat du 24/12/2026).
 PANNE = ("[internal error in tokfit's kernel server ({}): this call's output is lost and its code may or may not "
          "have run; call agir again]")
-ANNEXE_ENCORE = "[side kernel: the earlier call to agir is still running ({} s so far)]\n"
+ANNEXE_ENCORE = "[side kernel: the earlier call to agir is still running ({} s so far); wait_earlier() waits for it]\n"
 # Dans l'annexe, pendant l'appel en tâche de fond (constat du 30/12/2026, attente d'un déploiement de 10 min) : une
 # cellule coupée à son délai ne conseille pas de la relancer plus longue, l'annexe passerait en tâche de fond à son tour
 # et l'appel suivant serait refusé (`ANNEXE_OCCUPEE`) ; un nom inconnu (NameError) dit où sont les variables. Sans
 # cela, l'agent y cherchait une variable du noyau principal, puis y attendait la fin de l'appel, appel après appel.
-ANNEXE_DELAI = ("\n[side kernel: the earlier call to agir is still running, and waiting here does not bring its output "
+ANNEXE_DELAI = ("\n[side kernel: the earlier call to agir is still running, and sleeping here does not bring its output "
                 "sooner: it comes back to you on its own, as a message, when it ends. End your turn, saying what you are "
-                "waiting for; other long work: job(command)]")
+                "waiting for, or run wait_earlier(), which returns as soon as it ends; other long work: job(command)]")
 ANNEXE_NOM = ("\n[side kernel: `{}` is not defined here: your variables are in the main kernel, still busy with the "
-              "earlier call to agir; redefine what you need here, or end your turn and wait for that call's output]")
+              "earlier call to agir; redefine what you need here, or wait for that call's output: end your turn, or run wait_earlier()]")
 NOM_INCONNU = re.compile(r"NameError: name '(\w+)' is not defined")
 # Les deux noyaux de l'agent occupés : rendu dès que l'appel de l'annexe a lui aussi passé le seuil du client, sinon à la
 # borne. L'attendre jusqu'à la borne puis refuser sans issue laissait l'agent bloqué (constat du 28/12/2026 : deux
@@ -428,6 +444,43 @@ class Poste:
     depuis_annexe: Optional[float] = None
     # Arrivée de l'appel en tâche de fond dont l'annexe a déjà dit le mode d'emploi (`ANNEXE`).
     annoncee: Optional[float] = None
+    # Un appel de l'annexe attend la fin de l'appel du noyau principal (`wait_earlier()`) : `attend`, et la sortie que
+    # celui-ci lui remet (`remise`) ; `relais` les garde, avec la remise à None de `depuis` (`terminer`).
+    relais: threading.Condition = field(default_factory=threading.Condition)
+    attend: bool = False
+    remise: Optional[Execution] = None
+
+    def terminer(self, execution: Optional[Execution]) -> bool:
+        """L'appel du noyau principal finit (`depuis` remis à None) : sa sortie `execution` remise à l'appel de
+        l'annexe qui l'attend, vrai ; None (erreur, fin de tour que le connecteur doit lire) : rien de remis."""
+        with self.relais:
+            self.depuis = None
+            remise = self.attend and execution is not None
+            if remise:
+                self.remise = execution
+            self.attend = False
+            self.relais.notify_all()
+        return remise
+
+    def attendre_principal(self, fin: float) -> Tuple[str, List[Dict[str, str]]]:
+        """`wait_earlier()` : attend jusqu'à `fin` (avant la borne du client) la fin de l'appel du noyau principal ; le
+        texte à ajouter à la sortie de l'annexe, et les images de la sortie remise."""
+        with self.relais:
+            depuis = self.depuis
+            if depuis is None:
+                return ATTENTE_SANS, []
+            self.attend, self.remise = True, None
+            while self.attend and (reste := fin - time.monotonic()) > 0:
+                self.relais.wait(reste)
+            remise, self.remise, self.attend = self.remise, None, False
+            ecoule = round(time.monotonic() - depuis)
+            if remise is not None:
+                texte = ATTENTE_FINIE.format(ecoule, "" if remise.ok else ", failed") + remise.sortie
+                return texte, list(remise.images or [])
+            if self.depuis is None:
+                return ATTENTE_SANS, []
+            debut = self.noyau.debut
+            return ATTENTE_ENCORE.format(ecoule, round(ecoule if debut is None else self.noyau.echeance - debut)), []
 
     def prendre_son_tour(self, attente_s: float, seuil_s: Optional[float]) -> Tour:
         """`verrou` pris dans `attente_s` (négatif : sans limite) : "tour" ; sinon "occupe". En session interactive
@@ -446,9 +499,9 @@ class Poste:
         tenu)."""
         return self.demarre and self.appels == 0 and all(noyau.au_repos() for noyau in self.noyaux())
 
-    def en_annexe(self) -> str:
+    def en_annexe(self, borne_s: float) -> str:
         """Ligne qui précède la sortie d'un appel de l'annexe : le mode d'emploi la première fois pour la cellule en
-        cours du noyau principal, puis une ligne courte."""
+        cours du noyau principal (`borne_s` : l'attente la plus longue de `wait_earlier()`), puis une ligne courte."""
         depuis, debut = self.depuis, self.noyau.debut
         if depuis is None:
             return ""  # finie entre-temps : son résultat est déjà parti
@@ -456,7 +509,7 @@ class Poste:
         if self.annoncee == depuis:
             return ANNEXE_ENCORE.format(ecoule)
         self.annoncee = depuis
-        return ANNEXE.format(ecoule, round(ecoule if debut is None else self.noyau.echeance - debut))
+        return ANNEXE.format(ecoule, round(ecoule if debut is None else self.noyau.echeance - debut), int(borne_s))
 
     def noyaux(self) -> List[Noyau]:
         return [self.noyau] + ([self.annexe] if self.annexe is not None else [])
@@ -601,6 +654,13 @@ class Serveur:
         log.warning("clé refusée par le service : la clé suivante prend le relais")
         return True
 
+    def amorce_du_poste(self) -> str:
+        """Amorce des noyaux d'un agent : avec `wait_earlier()` (`ATTENTE_DEF`) en session interactive, où un appel
+        passe en tâche de fond chez le client ; le noyau principal l'a aussi, pour l'appel qui suit la fin."""
+        assert self.amorce is not None
+        fond = self.fond
+        return self.amorce + "\n" + ATTENTE_DEF if fond is not None and not fond.rendre else self.amorce
+
     @property
     def fond(self) -> Optional[Fond]:
         """Passage d'un appel en tâche de fond chez le client : celui de Claude Code, jamais pour Codex ni Antigravity
@@ -645,7 +705,7 @@ class Serveur:
                 libere = self.liberes.pop(agent, None)
                 ancien = libere.dossier if libere is not None else None
                 depart = ancien if ancien is not None and os.path.isdir(ancien) else dossier
-                poste = Poste(Noyau(self.amorce, self.max_sortie, depart or self.cwd, self.vers,
+                poste = Poste(Noyau(self.amorce_du_poste(), self.max_sortie, depart or self.cwd, self.vers,
                                     seuil_memoire_mo=self.lourd_mo))
                 self.postes[agent] = poste
                 self.liberer_en_trop(agent)
@@ -767,10 +827,10 @@ class Serveur:
             return Execution(ANNEXE_OCCUPEE, True)
         poste.depuis_annexe = arrivee
         try:
-            tete = poste.en_annexe()
+            tete = poste.en_annexe(fond.borne_s)
             if poste.annexe is None:
                 assert self.amorce is not None
-                poste.annexe = Noyau(self.amorce, self.max_sortie, poste.noyau.cwd, self.vers,
+                poste.annexe = Noyau(self.amorce_du_poste(), self.max_sortie, poste.noyau.cwd, self.vers,
                                       seuil_memoire_mo=self.lourd_mo, conseil_delai=poste.conseil_annexe)
                 tete += poste.annexe.demarrer()
             if not self.commencer(ident, poste.annexe):
@@ -779,7 +839,12 @@ class Serveur:
         finally:
             poste.depuis_annexe = None
             poste.verrou_annexe.release()
-        return execution._replace(sortie=tete + execution.sortie)
+        sortie, images = tete + execution.sortie, list(execution.images or [])
+        if execution.attente:
+            texte, remises = poste.attendre_principal(arrivee + fond.borne_s)
+            sortie += ("" if not sortie or sortie.endswith("\n") else "\n") + texte
+            images += remises
+        return execution._replace(sortie=sortie, images=images or None)
 
     def appel(self, ident: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         if params.get("name") == "compte" and self.lien() is not None:
@@ -809,6 +874,7 @@ class Serveur:
             fond = self.fond
             seuil = fond.seuil_s if fond is not None and not fond.rendre else None
             tour = poste.prendre_son_tour(-1.0 if fond is None else fond.borne_s, seuil)
+            remis = False
             if tour == "occupe":
                 return self.texte(ident, OCCUPE, erreur=False)
             if tour == "annexe":
@@ -830,8 +896,13 @@ class Serveur:
                     execution = poste.noyau.executer(code, delai, faits_de(arguments), attente)
                     if prefixe:
                         execution, prefixe = execution._replace(sortie=prefixe + execution.sortie), ""
+                    remis = poste.terminer(execution if execution.fini is None else None)
+                    if execution.attente:  # `wait_earlier()` dans le noyau principal : rien ne tourne ailleurs
+                        sortie = execution.sortie
+                        execution = execution._replace(
+                            sortie=sortie + ("" if not sortie or sortie.endswith("\n") else "\n") + ATTENTE_SANS)
                 finally:
-                    poste.depuis = None
+                    poste.terminer(None)
                     poste.verrou.release()
         except OSError:
             self.antigravity_ready(False)
@@ -842,6 +913,8 @@ class Serveur:
             self.compteur.ajouter(execution.usage)
         self.antigravity_ready(execution.ok or execution.cell_response)
         texte = (prefixe + execution.sortie) if prefixe else execution.sortie
+        if remis:
+            texte, execution = REMIS, execution._replace(images=None)
         reponse = self.texte(ident, texte if texte.strip() else "(no output)", erreur=not execution.ok)
         if not execution.ok and execution.cell_response:
             reponse["result"]["_meta"] = {"workspace-kernel/cell-response": True}

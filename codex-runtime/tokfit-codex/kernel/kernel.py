@@ -52,7 +52,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from kernel import tubes
 from kernel.cellule import (
-    AMORCE, APERCU, CELLULE, DOSSIER, GROUPES, IMPORTS, MEMOIRE, PROLONGE, PROLONGEE_MAX, REQUETE_SONDE, SONDE,
+    AMORCE, APERCU, ATTENTE, CELLULE, DOSSIER, GROUPES, IMPORTS, MEMOIRE, PROLONGE, PROLONGEE_MAX, REQUETE_SONDE, SONDE,
     VARIABLES,
 )
 from kernel.memoire import SEUIL_MO, disponible_mo, prioriser_pour_oom, residente_mo, taille_mo
@@ -164,6 +164,8 @@ class Execution(NamedTuple):
     # Images montrées par `look` (`{"data": base64, "mimeType": …}`), rendues en blocs image.
     images: Optional[List[Dict[str, str]]] = None
     cell_response: bool = False
+    # La cellule a appelé `wait_earlier()` (noyau annexe, `kernel/server.py`) et a réussi.
+    attente: bool = False
 
 
 class Sonde(NamedTuple):
@@ -651,7 +653,8 @@ class Noyau:
                   if isinstance(image, dict) and isinstance(image.get("data"), str)
                   and isinstance(image.get("mimeType"), str)] if isinstance(brutes, list) else []
         return Execution(tronque(str(reponse["sortie"]), limite), ok,
-                         fini if ok and isinstance(fini, str) else None, appels or None, images or None, cell_response=True)
+                         fini if ok and isinstance(fini, str) else None, appels or None, images or None, cell_response=True,
+                         attente=ok and reponse.get(ATTENTE) is True)
 
     def interrompre_jusqu_a(self, delai_s: float) -> Optional[dict[str, object]]:
         """Interrompt la cellule en cours, l'interruption renvoyée toutes les `INTERRUPTION_TOUS_S` ; sa

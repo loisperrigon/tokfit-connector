@@ -56,6 +56,10 @@ CELLULE = "cellule"
 # Seuil d'alerte de la mémoire du noyau en Mo, posé par le pilote dans chaque requête (`{"memoire_mo": n}`) : au-delà,
 # la réponse finit par la ligne de `kernel/memoire.py` (taille du noyau, plus grosses variables).
 MEMOIRE = "memoire_mo"
+# Nom que `wait_earlier()` du noyau annexe pose pendant une cellule (`ATTENTE_DEF` de `kernel/server.py`) : la réponse
+# dit `{"attente": true}`, et le serveur attend après elle la fin de l'appel du noyau principal.
+ATTENDRE_PRINCIPAL = "__wait_earlier__"
+ATTENTE = "attente"
 
 class Canal(Protocol):
     """Le tube des réponses (`worker.Canal` : une ligne entière par écriture, partagée avec le fil de l'aperçu)."""

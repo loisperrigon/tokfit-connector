@@ -19,9 +19,9 @@ Chaque cellule est inscrite dans `linecache` sous `<cell-N>` :
 (c'est ce que `sauve_outil` lit). SIGINT (sous Windows : un octet sur le tube des interruptions, qui lève
 SIGINT) interrompt la cellule en cours
 (`KeyboardInterrupt`) sans perdre l'état : le worker pose lui-même son
-gestionnaire au démarrage, car il hérite sinon de la disposition de son
+gestionnaire (`Interruption`) au démarrage, car il hérite sinon de la disposition de son
 parent (SIG_IGN sous `nohup` ou un shell non interactif en arrière-plan), et
-un délai dépassé finirait en arrêt forcé, l'état perdu.
+un délai dépassé finirait en arrêt forcé, l'état perdu ; hors du code d'une cellule, il ne fait rien.
 
 La sortie rendue est coupée à `<limite>`, plus les textes des outils de lecture qu'elle affiche (`__room__`,
 `kernel/output.py`, place annoncée par `__room_ok__`) ; la sortie entière de la dernière
@@ -44,7 +44,7 @@ import sys
 import threading
 import time
 import traceback
-from types import CodeType, ModuleType, TracebackType
+from types import CodeType, FrameType, ModuleType, TracebackType
 from typing import Any, Dict, List, Optional, Set, TextIO, Tuple
 
 RACINE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -242,6 +242,28 @@ def noms_definis(espace: Dict[str, Any], socle: Set[str]) -> Dict[str, List[str]
     return {cellule.VARIABLES: bornes(variables), cellule.IMPORTS: bornes(imports)}
 
 
+class Interruption:
+    """Gestionnaire de SIGINT du worker : `KeyboardInterrupt` pendant le code d'une cellule (`active`), rien
+    ailleurs. Le pilote renvoie l'interruption jusqu'à la réponse d'une cellule sourde ou en délai de grâce : une
+    interruption tombée après la fin du code perdait la sortie ou, levée dans `boucle` hors de tout `try` (après la
+    réponse), arrêtait le worker, tué par SIGINT ou bloqué derrière un fil non démon, état perdu (constat du
+    01/01/2027, test_cellule_sourde_continue_etat_garde instable sous charge). Un gestionnaire Python et non
+    SIG_IGN : un processus lancé par une cellule repart avec la disposition par défaut."""
+
+    def __init__(self) -> None:
+        self.active = False
+
+    def __call__(self, signum: int, frame: Optional[FrameType]) -> None:
+        if self.active:
+            raise KeyboardInterrupt
+
+    def poser(self) -> None:
+        signal.signal(signal.SIGINT, self)
+
+
+INTERRUPTION = Interruption()
+
+
 def executer(code: str, numero: int, espace: Dict[str, Any], limite: int,
              apercu: Optional[Apercu] = None, plafonnee: bool = False) -> Dict[str, Any]:
     """Exécute une cellule ; `plafonnee` : sous le plafond de mémoire (`memoire.plafonner`), et une `MemoryError`
@@ -254,10 +276,13 @@ def executer(code: str, numero: int, espace: Dict[str, Any], limite: int,
     sys.stdout = sys.stderr = capture
     espace[FINI] = None
     espace.pop(PLACE, None)
+    espace.pop(cellule.ATTENDRE_PRINCIPAL, None)
     ok = True
     budget: Optional[int] = None
     manque = False
+    INTERRUPTION.poser()
     try:
+        INTERRUPTION.active = True
         with memoire.plafonner() if plafonnee else contextlib.nullcontext() as budget:
             corps, derniere = compiler(code, nom)
             if corps is not None:
@@ -269,9 +294,11 @@ def executer(code: str, numero: int, espace: Dict[str, Any], limite: int,
                     # Une chaîne (lire, carte…) se lit telle quelle : son repr échapperait chaque saut de ligne.
                     capture.write((valeur if isinstance(valeur, str) else repr(valeur)) + "\n")
     except KeyboardInterrupt as interruption:
+        INTERRUPTION.active = False
         ok = False
         capture.write(f"KeyboardInterrupt{ligne_interrompue(interruption.__traceback__, nom, code)}\n")
     except BaseException as erreur:  # noqa: BLE001 - l'erreur du code est le résultat rendu au modèle
+        INTERRUPTION.active = False
         ok = False
         manque = isinstance(erreur, MemoryError)
         if isinstance(erreur, SystemExit) and erreur.code in (None, 0):
@@ -280,11 +307,14 @@ def executer(code: str, numero: int, espace: Dict[str, Any], limite: int,
             pile = traceback.format_exception(type(erreur), erreur, sans_cadres_du_noyau(erreur.__traceback__))
             capture.write(resume_traceback("".join(pile)) + "\n")
     finally:
+        INTERRUPTION.active = False
+        INTERRUPTION.poser()  # la cellule a pu poser le sien (SIG_IGN, default_int_handler…)
         sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
         if apercu is not None:
             apercu.suivre(None)
     complete = capture.valeur()
     fini = espace.pop(FINI, None)
+    attente = espace.pop(cellule.ATTENDRE_PRINCIPAL, None)
     usage = espace.pop(USAGE, None)
     sortie, marge = borne(complete, limite, espace.pop(PLACE, None), DANS_SORTIE)
     if sortie != complete:
@@ -295,7 +325,7 @@ def executer(code: str, numero: int, espace: Dict[str, Any], limite: int,
             "fini": str(fini) if ok and fini is not None else None,
             "usage": {cle: n for cle, n in usage.items() if isinstance(cle, str) and type(n) is int}
             if isinstance(usage, dict) else {},
-            "images": images_valides(espace.pop(IMAGES, None))}
+            "images": images_valides(espace.pop(IMAGES, None)), cellule.ATTENTE: ok and attente is True}
 
 
 def ligne_interrompue(tb: Optional[TracebackType], nom: str, code: str) -> str:
@@ -335,10 +365,7 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
     socle = set(espace)
     numero = 0
     while True:
-        try:
-            ligne = requetes.readline()
-        except KeyboardInterrupt:
-            continue  # SIGINT arrivé après la fin de la cellule : rien à interrompre.
+        ligne = requetes.readline()  # SIGINT entre deux cellules : rien à interrompre (`Interruption`)
         if not ligne:
             return
         if ligne.strip() == cellule.REQUETE_SONDE:
@@ -376,23 +403,17 @@ def boucle(fd_requetes: int, fd_reponses: int, limite: int) -> None:
 def alerter_memoire(reponse: Dict[str, Any], espace: Dict[str, Any], socle: Set[str], seuil: object) -> None:
     """Mémoire rendue après la cellule et, au-delà du seuil de la requête (`memoire.SEUIL_MO` sans seuil valable), la
     ligne d'alerte ajoutée au bout de la sortie, que la coupe du pilote garde (`kernel/memoire.py`)."""
-    try:
-        ligne = memoire.apres_cellule(espace, socle, seuil if type(seuil) is int and seuil > 0 else memoire.SEUIL_MO)
-    except KeyboardInterrupt:
-        return  # le délai de la cellule est passé pendant la mesure : la sortie part sans la ligne
+    # Hors de la cellule (`Interruption`) : la mesure, bornée (`memoire.ESTIMATION_S`), n'est pas interrompue.
+    ligne = memoire.apres_cellule(espace, socle, seuil if type(seuil) is int and seuil > 0 else memoire.SEUIL_MO)
     if ligne:
         reponse["sortie"] = str(reponse["sortie"]).rstrip("\n") + "\n" + ligne + "\n"
 
 
 def repondre(reponses: Canal, reponse: Dict[str, Any]) -> None:
-    """Écrit `reponse` avec les travaux de fond encore vivants. Cellule finie : une interruption encore renvoyée par
-    le pilote ne coupe pas la réponse en cours d'écriture."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    try:
-        reponse[cellule.GROUPES] = cellule.groupes()
-        reponses.write(json.dumps(reponse, ensure_ascii=False) + "\n")
-    finally:
-        signal.signal(signal.SIGINT, signal.default_int_handler)
+    """Écrit `reponse` avec les travaux de fond encore vivants ; hors de la cellule, une interruption encore renvoyée
+    par le pilote ne la coupe pas (`Interruption`)."""
+    reponse[cellule.GROUPES] = cellule.groupes()
+    reponses.write(json.dumps(reponse, ensure_ascii=False) + "\n")
 
 
 def dossier_courant() -> Optional[str]:
@@ -404,7 +425,7 @@ def dossier_courant() -> Optional[str]:
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT, signal.default_int_handler)
+    INTERRUPTION.poser()
     memoire.proteger_les_enfants()  # avant toute cellule, et avant le relevé des fonctions de la bibliothèque standard
     if len(sys.argv) > 4:
         tubes.ecouter_interruptions(tubes.ouvrir(sys.argv[4], ecriture=False))
